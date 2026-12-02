@@ -1111,6 +1111,13 @@ impl SessionManager {
         self.state.lock().sessions.get(name).cloned()
     }
 
+    /// When the session's absolute lifetime ends (`created_at + absolute_ttl`).
+    pub fn absolute_deadline(&self, name: &SessionName) -> Option<Instant> {
+        let session = self.get(name)?;
+        let created_at = session.state.lock().created_at;
+        Some(created_at + self.policy.absolute_ttl)
+    }
+
     /// Remote-admin `create`.
     ///
     /// Must be called from within a Tokio runtime: the session's output pump is

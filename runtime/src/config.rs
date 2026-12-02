@@ -83,6 +83,11 @@ pub struct PtyConfig {
     /// A request with no `ttl_secs` remains one hour; Connect/Remote may request
     /// up to this operator-controlled ceiling.
     pub tools_attach_ttl: Duration,
+    /// The operator's permission to exceed the 24h default lease maximum
+    /// (`24h..=365d`, default `24h`). `tools_attach_ttl` may not exceed it. While
+    /// it is `24h` the runtime behaves exactly as before; raising it also
+    /// enforces `min(tools_attach_ttl, session's remaining absolute TTL)`.
+    pub tools_attach_ttl_ceiling: Duration,
 }
 
 const PTY_KEYS: &[&str] = &[
@@ -102,6 +107,7 @@ const PTY_KEYS: &[&str] = &[
     "seed_dir",
     "tools_listen",
     "tools_attach_ttl",
+    "tools_attach_ttl_ceiling",
 ];
 
 /// Parse and fail-closed validate a delivered PTY projection.
@@ -169,6 +175,7 @@ pub fn validate_projection(input: &str) -> Result<PtyConfig, Error> {
         seed_dir: string_with_default(pty, "seed_dir", "")?.to_string(),
         tools_listen: string_with_default(pty, "tools_listen", "")?.to_string(),
         tools_attach_ttl: duration_with_default(pty, "tools_attach_ttl", "24h")?,
+        tools_attach_ttl_ceiling: duration_with_default(pty, "tools_attach_ttl_ceiling", "24h")?,
         kill_domain_requirement: parse_kill_domain(string_with_default(
             pty,
             "kill_domain_tier",
@@ -386,11 +393,26 @@ fn validate_lifecycle(config: &PtyConfig) -> Result<(), Error> {
     if config.tools_attach_ttl.is_zero() {
         return Err(Error::Config("tools_attach_ttl must be non-zero".into()));
     }
-    if config.tools_attach_ttl > crate::tools::DEFAULT_TOOLS_ATTACH_MAX_TTL {
+    let ceiling = config.tools_attach_ttl_ceiling;
+    if ceiling < crate::tools::DEFAULT_TOOLS_ATTACH_MAX_TTL
+        || ceiling > crate::tools::MAX_TOOLS_ATTACH_CEILING
+    {
         return Err(Error::Config(format!(
-            "tools_attach_ttl must not exceed the hard 24h lease maximum ({:?})",
-            crate::tools::DEFAULT_TOOLS_ATTACH_MAX_TTL
+            "tools_attach_ttl_ceiling must be between 24h and 365d, got {ceiling:?}"
         )));
+    }
+    if config.tools_attach_ttl > ceiling {
+        // At the default ceiling the text is the pre-existing one, byte for byte.
+        return Err(Error::Config(
+            if ceiling == crate::tools::DEFAULT_TOOLS_ATTACH_MAX_TTL {
+                format!(
+                    "tools_attach_ttl must not exceed the hard 24h lease maximum ({:?})",
+                    crate::tools::DEFAULT_TOOLS_ATTACH_MAX_TTL
+                )
+            } else {
+                format!("tools_attach_ttl must not exceed tools_attach_ttl_ceiling ({ceiling:?})")
+            },
+        ));
     }
     if !config.tools_listen.is_empty() && !crate::server::bind_is_loopback(&config.tools_listen) {
         // Fail closed. The tools listener carries no credential of its own: its
@@ -556,6 +578,87 @@ admin_credential_hash = "{HASH}"
             let error =
                 validate_projection(&projection).expect_err("incompatible TTLs must fail closed");
             assert!(error.to_string().contains(constraint), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_default_ceiling_is_24h_and_keeps_the_hard_maximum_message() {
+        let config = validate_projection(&valid()).expect("default projection validates");
+        assert_eq!(
+            config.tools_attach_ttl_ceiling,
+            crate::tools::DEFAULT_TOOLS_ATTACH_MAX_TTL
+        );
+        let error = validate_projection(&format!("{}tools_attach_ttl = \"25h\"\n", valid()))
+            .expect_err("25h above the default ceiling");
+        assert!(
+            error
+                .to_string()
+                .ends_with("tools_attach_ttl must not exceed the hard 24h lease maximum (86400s)"),
+            "{error}"
+        );
+        // An explicit 24h ceiling is the default, not a raised one.
+        let error = validate_projection(&format!(
+            "{}tools_attach_ttl_ceiling = \"24h\"\ntools_attach_ttl = \"25h\"\n",
+            valid()
+        ))
+        .expect_err("25h above an explicit 24h ceiling");
+        assert!(
+            error.to_string().contains("hard 24h lease maximum"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_raised_ceiling_admits_a_longer_tools_attach_ttl() {
+        for (ceiling, ttl) in [
+            ("7d", "7d"),
+            ("30d", "7d"),
+            ("365d", "365d"),
+            ("365d", "25h"),
+        ] {
+            let config = validate_projection(&format!(
+                "{}tools_attach_ttl_ceiling = \"{ceiling}\"\ntools_attach_ttl = \"{ttl}\"\n",
+                valid().replace(
+                    "absolute_session_ttl = \"12h\"",
+                    "absolute_session_ttl = \"366d\""
+                )
+            ))
+            .unwrap_or_else(|error| panic!("{ceiling}/{ttl}: {error}"));
+            assert!(config.tools_attach_ttl <= config.tools_attach_ttl_ceiling);
+        }
+    }
+
+    #[test]
+    fn ceiling_and_tools_attach_ttl_must_be_consistent() {
+        for (extra, constraint) in [
+            // above the ceiling, raised: the new message names the ceiling
+            (
+                "tools_attach_ttl_ceiling = \"7d\"\ntools_attach_ttl = \"8d\"\n",
+                "tools_attach_ttl must not exceed tools_attach_ttl_ceiling",
+            ),
+            // ceiling above 365d
+            (
+                "tools_attach_ttl_ceiling = \"366d\"\n",
+                "tools_attach_ttl_ceiling must be between 24h and 365d",
+            ),
+            (
+                "tools_attach_ttl_ceiling = \"8761h\"\n",
+                "tools_attach_ttl_ceiling must be between 24h and 365d",
+            ),
+            // ceiling below the 24h default
+            (
+                "tools_attach_ttl_ceiling = \"23h\"\n",
+                "tools_attach_ttl_ceiling must be between 24h and 365d",
+            ),
+            // ceiling below an explicit tools_attach_ttl at default
+            (
+                "tools_attach_ttl_ceiling = \"24h\"\ntools_attach_ttl = \"48h\"\n",
+                "hard 24h lease maximum",
+            ),
+        ] {
+            let error = validate_projection(&format!("{}{extra}", valid()))
+                .expect_err("inconsistent ceiling must fail closed");
+            assert!(error.to_string().contains(constraint), "{extra}: {error}");
         }
     }
 

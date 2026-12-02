@@ -68,6 +68,8 @@ pub const DEFAULT_TOOLS_ATTACH_TTL: Duration = Duration::from_secs(60 * 60);
 /// Default configured upper bound. Connect/Remote offer up to 24 hours; the
 /// operator can lower this with `[pty].tools_attach_ttl` / `PTY_TOOLS_ATTACH_TTL`.
 pub const DEFAULT_TOOLS_ATTACH_MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Largest value `[pty].tools_attach_ttl_ceiling` may take (365 days).
+pub const MAX_TOOLS_ATTACH_CEILING: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// Bound on requests a session may have in flight toward its Mac. Past it the
 /// loopback caller gets a JSON-RPC error immediately rather than queueing.
 pub const MAX_INFLIGHT_PER_SESSION: usize = 64;
@@ -348,6 +350,20 @@ impl ToolsHub {
         session: &SessionName,
         ttl: Duration,
     ) -> Result<MintedToolsAttach, Error> {
+        self.mint_with_ttl_at(session, ttl, Instant::now(), None)
+    }
+
+    /// [`Self::mint_with_ttl`] with a caller-supplied `now` and an optional
+    /// hard `cap` on the expiry (the session's absolute deadline). The expiry is
+    /// `min(now + ttl, cap)`, so a second-boundary race can never put a grant
+    /// past the session it belongs to.
+    pub fn mint_with_ttl_at(
+        &self,
+        session: &SessionName,
+        ttl: Duration,
+        now: Instant,
+        cap: Option<Instant>,
+    ) -> Result<MintedToolsAttach, Error> {
         if ttl.is_zero() {
             return Err(Error::Other("tools attach TTL must be non-zero".into()));
         }
@@ -359,7 +375,7 @@ impl ToolsHub {
         }
         let encoded = random_hex()?;
         let hash = sha256(&encoded);
-        let expires_at = Instant::now() + ttl;
+        let expires_at = cap.map_or(now + ttl, |cap| (now + ttl).min(cap));
         self.grants
             .lock()
             .insert(session.clone(), Grant { hash, expires_at });
@@ -1013,6 +1029,33 @@ mod tests {
         assert!(hub.mint_with_ttl(&session("zero"), Duration::ZERO).is_err());
         assert!(hub
             .mint_with_ttl(&session("over"), Duration::from_secs(24 * 60 * 60 + 1),)
+            .is_err());
+    }
+
+    #[test]
+    fn mint_at_expires_at_now_plus_ttl_but_never_past_the_cap() {
+        let hub = ToolsHub::new(Duration::from_secs(7 * 86400), AuditLogger);
+        let now = Instant::now();
+        let ttl = Duration::from_secs(7 * 86400);
+        let free = hub
+            .mint_with_ttl_at(&session("free"), ttl, now, None)
+            .unwrap();
+        assert_eq!(free.expires_at, now + ttl);
+        let capped = hub
+            .mint_with_ttl_at(
+                &session("cap"),
+                ttl,
+                now,
+                Some(now + Duration::from_secs(5)),
+            )
+            .unwrap();
+        assert_eq!(capped.expires_at, now + Duration::from_secs(5));
+        let roomy = hub
+            .mint_with_ttl_at(&session("roomy"), ttl, now, Some(now + ttl))
+            .unwrap();
+        assert_eq!(roomy.expires_at, now + ttl);
+        assert!(hub
+            .mint_with_ttl_at(&session("over"), ttl + Duration::from_secs(1), now, None)
             .is_err());
     }
 
