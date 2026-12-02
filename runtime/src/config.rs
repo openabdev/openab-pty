@@ -520,6 +520,61 @@ admin_credential_hash = "{HASH}"
     }
 
     #[test]
+    fn long_ttl_8760h_idle_and_8760h_absolute_round_trip_exactly() {
+        let config = validate_projection(&format!(
+            "{}detached_idle_ttl = \"8760h\"\n",
+            valid().replace(
+                "absolute_session_ttl = \"12h\"",
+                "absolute_session_ttl = \"8760h\"",
+            )
+        ))
+        .expect("a 365-day idle and absolute lifetime is a valid projection");
+        let year = Duration::from_secs(8760 * 60 * 60);
+        assert_eq!(config.detached_idle_ttl, year);
+        assert_eq!(config.absolute_session_ttl, year);
+        let policy = crate::session::SessionPolicy::from_config(&config);
+        assert_eq!(policy.detached_idle_ttl, year);
+        assert_eq!(policy.absolute_ttl, year);
+    }
+
+    #[test]
+    fn long_ttl_720h_idle_and_365d_absolute_round_trip_exactly() {
+        let config = validate_projection(&format!(
+            "{}detached_idle_ttl = \"720h\"\n",
+            valid().replace(
+                "absolute_session_ttl = \"12h\"",
+                "absolute_session_ttl = \"365d\"",
+            )
+        ))
+        .expect("a 30-day idle TTL under a 365-day absolute lifetime is valid");
+        let thirty_days = Duration::from_secs(30 * 24 * 60 * 60);
+        let year = Duration::from_secs(365 * 24 * 60 * 60);
+        assert_eq!(config.detached_idle_ttl, thirty_days);
+        assert_eq!(config.absolute_session_ttl, year);
+        let policy = crate::session::SessionPolicy::from_config(&config);
+        assert_eq!(policy.detached_idle_ttl, thirty_days);
+        assert_eq!(policy.absolute_ttl, year);
+    }
+
+    #[test]
+    fn long_ttl_720h_absolute_shorter_than_8760h_idle_is_rejected() {
+        let error = validate_projection(&format!(
+            "{}detached_idle_ttl = \"8760h\"\n",
+            valid().replace(
+                "absolute_session_ttl = \"12h\"",
+                "absolute_session_ttl = \"720h\"",
+            )
+        ))
+        .expect_err("an absolute lifetime shorter than the idle TTL must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("must not be shorter than detached_idle_ttl"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn withdrawn_knobs_are_rejected_as_unknown_keys() {
         // The liveness/admission values are constants now. An operator who still
         // sets one must be told, not silently ignored.

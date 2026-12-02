@@ -3194,6 +3194,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn long_ttl_thirty_day_idle_deadline_does_not_expire_on_first_tick() {
+        // Checks the state at the instant of the tick, not the exact deadline:
+        // there is no clock abstraction to move time forward, and this test does
+        // not sleep. It shows a 720 h detached idle TTL and a 365 d absolute
+        // lifetime do not tear down or warn a fresh, detached session.
+        let overrides = "detached_idle_ttl = \"720h\"\nabsolute_session_ttl = \"365d\"\n";
+        let manager = manager_with(
+            FakeSpawner::new(),
+            overrides,
+            SessionPolicy::from_config(&config(overrides)),
+        );
+        manager
+            .create(name("long-idle"), WindowSize::default())
+            .unwrap();
+        assert!(
+            manager.tick().await.is_empty(),
+            "a 30-day idle session must not warn or expire on its first tick"
+        );
+        assert!(manager.get(&name("long-idle")).unwrap().is_alive());
+    }
+
+    #[tokio::test]
     async fn a_session_created_on_an_old_manager_survives_its_first_tick() {
         // Regression guard for a bug that made the runtime stop working after
         // its own idle TTL elapsed: activity is stored as milliseconds since the
