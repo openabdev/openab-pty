@@ -464,6 +464,10 @@ pub struct ServerConfig {
     /// Upper bound on a tools-attach grant (`POST /admin/sessions/{s}/tools-attach`).
     /// The endpoint defaults an omitted `ttl_secs` to one hour.
     pub tools_attach_ttl: Duration,
+    /// The operator's permission to exceed 24h (`[pty].tools_attach_ttl_ceiling`).
+    /// At the default (24h) the mint endpoint behaves exactly as it always has;
+    /// above it, a lease is also bounded by the session's remaining absolute TTL.
+    pub tools_attach_ttl_ceiling: Duration,
     /// Liveness ping interval on tools-attach sockets. Production uses
     /// [`tools::PING_INTERVAL`]; tests shorten it to observe a liveness close.
     pub tools_ping_interval: Duration,
@@ -477,6 +481,7 @@ impl Default for ServerConfig {
             drain_grace: Duration::from_secs(3),
             tick_interval: Duration::from_secs(1),
             tools_attach_ttl: tools::DEFAULT_TOOLS_ATTACH_MAX_TTL,
+            tools_attach_ttl_ceiling: tools::DEFAULT_TOOLS_ATTACH_MAX_TTL,
             tools_ping_interval: tools::PING_INTERVAL,
         }
     }
@@ -1258,6 +1263,32 @@ async fn tools_attach(
         })
 }
 
+/// The largest lease the mint endpoint will grant right now, in raised mode.
+#[derive(Debug, PartialEq, Eq)]
+struct TtlLimit {
+    max: Duration,
+    /// The session's remaining absolute lifetime is what sets `max`
+    /// (it is shorter than `tools_attach_ttl`).
+    remaining_binds: bool,
+}
+
+/// `min(tools_attach_ttl, whole seconds left until the session's absolute
+/// deadline)`. Pure, with `now` injected, so the boundary is table-testable.
+fn ttl_limit(now: Instant, deadline: Instant, tools_attach_ttl: Duration) -> TtlLimit {
+    let remaining = Duration::from_secs(deadline.saturating_duration_since(now).as_secs());
+    if remaining < tools_attach_ttl {
+        TtlLimit {
+            max: remaining,
+            remaining_binds: true,
+        }
+    } else {
+        TtlLimit {
+            max: tools_attach_ttl,
+            remaining_binds: false,
+        }
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ToolsMintRequest {
     /// Optional lease requested by Connect/Remote. Missing stays one hour;
@@ -1292,23 +1323,50 @@ async fn admin_tools_mint(
             .into_response();
     }
     let max_ttl = state.tools.max_ttl();
+    let raised = state.config.tools_attach_ttl_ceiling > tools::DEFAULT_TOOLS_ATTACH_MAX_TTL;
+    // One `now` for the check, the grant and the reported expiry (raised mode).
+    let now = tokio::time::Instant::now().into_std();
+    let deadline = if raised {
+        state
+            .manager
+            .absolute_deadline(&name)
+            .map(tokio::time::Instant::into_std)
+    } else {
+        None
+    };
     let ttl = request
         .and_then(|Json(body)| body.ttl_secs)
         .map(Duration::from_secs)
         .unwrap_or_else(|| tools::DEFAULT_TOOLS_ATTACH_TTL.min(max_ttl));
-    if ttl.is_zero() || ttl > max_ttl {
+    // Default ceiling: accept iff `ttl <= tools_attach_ttl`, as before. Raised:
+    // accept iff `ttl <= min(tools_attach_ttl, session's remaining lifetime)`.
+    let limit = match deadline {
+        Some(deadline) => ttl_limit(now, deadline, max_ttl),
+        None => TtlLimit {
+            max: max_ttl,
+            remaining_binds: false,
+        },
+    };
+    if ttl.is_zero() || ttl > limit.max {
+        let error = if limit.remaining_binds && !ttl.is_zero() {
+            format!(
+                "ttl_secs exceeds the session's remaining absolute lifetime ({}s); \
+                 raise [pty].absolute_session_ttl",
+                limit.max.as_secs()
+            )
+        } else {
+            format!(
+                "ttl_secs must be between 1 and {} (configured tools_attach_ttl maximum)",
+                limit.max.as_secs()
+            )
+        };
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!(
-                    "ttl_secs must be between 1 and {} (configured tools_attach_ttl maximum)",
-                    max_ttl.as_secs()
-                )
-            })),
+            Json(json!({ "error": error, "max_ttl_secs": limit.max.as_secs() })),
         )
             .into_response();
     }
-    match state.tools.mint_with_ttl(&name, ttl) {
+    match state.tools.mint_with_ttl_at(&name, ttl, now, deadline) {
         Ok(mut minted) => {
             let secret = String::from_utf8_lossy(minted.plaintext.as_bytes()).into_owned();
             minted.plaintext.zeroize();
@@ -1320,7 +1378,7 @@ async fn admin_tools_mint(
                     "verifier": minted.verifier,
                     "expires_in_secs": minted
                         .expires_at
-                        .saturating_duration_since(Instant::now())
+                        .saturating_duration_since(if raised { now } else { Instant::now() })
                         .as_secs(),
                     "ttl_secs": ttl.as_secs(),
                     "attach": format!("/tools/attach/{}", name.as_str()),
@@ -1678,6 +1736,45 @@ fn spawn_ticker(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn ttl_limit_is_the_exact_minimum_of_tools_ttl_and_whole_seconds_remaining() {
+        let now = Instant::now();
+        let seven_days = Duration::from_secs(7 * 86400);
+        let at = |remaining: Duration| ttl_limit(now, now + remaining, seven_days);
+        // Plenty of room: tools_attach_ttl binds.
+        assert_eq!(
+            at(seven_days + Duration::from_secs(1)),
+            TtlLimit {
+                max: seven_days,
+                remaining_binds: false
+            }
+        );
+        // Exactly tools_attach_ttl left: still tools_attach_ttl, not "remaining".
+        assert_eq!(at(seven_days).max, seven_days);
+        assert!(!at(seven_days).remaining_binds);
+        // One second short: remaining binds and is one lower.
+        let short = at(seven_days - Duration::from_secs(1));
+        assert_eq!(short.max, seven_days - Duration::from_secs(1));
+        assert!(short.remaining_binds);
+        // Fractions floor: 99.9s left admits 99s, never 100s.
+        assert_eq!(
+            at(Duration::from_millis(99_900)).max,
+            Duration::from_secs(99)
+        );
+        // `now + 1s` lowers the limit by exactly one second.
+        let later = ttl_limit(
+            now + Duration::from_secs(1),
+            now + Duration::from_secs(100),
+            seven_days,
+        );
+        assert_eq!(later.max, Duration::from_secs(99));
+        // Past the deadline: zero.
+        assert_eq!(
+            ttl_limit(now + Duration::from_secs(5), now, seven_days).max,
+            Duration::ZERO
+        );
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();

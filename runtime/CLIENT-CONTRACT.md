@@ -331,11 +331,24 @@ DELETE /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin
   stays attached; a Mac that redials must present the new secret. This is how a
   grant is renewed: mint before expiry, hand over the new secret.
 - Omit the body (or omit `ttl_secs`) for a **one-hour** grant. Connect/Remote
-  request one of 1/2/4/12/24 hours by sending seconds. `tools_attach_ttl` is the
-  operator's ceiling, default **24h** and itself hard-capped at 24h (env
-  `PTY_TOOLS_ATTACH_TTL`); it is not the default lease. `ttl_secs = 0` or a request above that ceiling is `400` with an
+  request one of 1/2/4/12/24 hours (or longer, where the operator allows it) by sending seconds. `tools_attach_ttl` is the
+  operator's ceiling, default **24h** and hard-capped at 24h unless the operator raises
+  `tools_attach_ttl_ceiling` (env `PTY_TOOLS_ATTACH_TTL`); it is not the default lease. `ttl_secs = 0` or a request above that ceiling is `400` with an
   error naming the maximum — never a successful response with a silent shorter
   lease. The session's own absolute TTL can still end it first.
+  A `400` also carries the cap as `"max_ttl_secs": <u64>` beside `"error"`, so a
+  client can show it and retry with a value that fits.
+  **Longer leases are opt-in.** `[pty].tools_attach_ttl_ceiling` (default `24h`;
+  `24h..=365d`; env `PTY_TOOLS_ATTACH_TTL_CEILING` in the image) is the operator's
+  permission to exceed 24h, and `tools_attach_ttl` may not exceed it. At the
+  default, nothing changes: 24h is the hard maximum and the session's absolute
+  TTL still ends a lease without a `400`. Once the ceiling is above 24h, every
+  mint is accepted only if `ttl_secs <= min(tools_attach_ttl, whole seconds left
+  of absolute_session_ttl)`, otherwise `400` with that minimum as `max_ttl_secs`;
+  an accepted grant reports `expires_in_secs` equal to `ttl_secs` and is never
+  silently shortened. The operator must raise `tools_attach_ttl_ceiling`,
+  `tools_attach_ttl` and `absolute_session_ttl` (default `12h`) together;
+  `detached_idle_ttl` can still end a detached session earlier.
 - `404` if the session does not exist; `501` if the plane is off.
 
 `DELETE` → `204` always (once the name parses). It drops the grant and closes any

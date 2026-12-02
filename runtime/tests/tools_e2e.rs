@@ -44,6 +44,27 @@ impl Harness {
     }
 
     async fn start_with_ping(tools_ttl: Duration, tools_ping_interval: Duration) -> Self {
+        Self::start_full(tools_ttl, None, "12h", tools_ping_interval).await
+    }
+
+    /// A raised-ceiling harness: `ceiling` is `[pty].tools_attach_ttl_ceiling`
+    /// and `absolute` is `[pty].absolute_session_ttl`.
+    async fn start_raised(tools_ttl: Duration, ceiling: &str, absolute: &str) -> Self {
+        Self::start_full(
+            tools_ttl,
+            Some(ceiling),
+            absolute,
+            openab_pty::tools::PING_INTERVAL,
+        )
+        .await
+    }
+
+    async fn start_full(
+        tools_ttl: Duration,
+        ceiling: Option<&str>,
+        absolute: &str,
+        tools_ping_interval: Duration,
+    ) -> Self {
         let audit = AuditLogger;
         let generated = AdminAuthenticator::generate();
         let admin_credential =
@@ -55,14 +76,17 @@ listen = "127.0.0.1:0"
 tls_terminated_upstream = true
 command = "/bin/sh"
 max_sessions = 4
-absolute_session_ttl = "12h"
+absolute_session_ttl = "{absolute}"
 scrollback_kib = 1024
 scrollback_replay = false
 admin_credential_hash = "{}"
 tools_listen = "127.0.0.1:0"
 tools_attach_ttl = "1h"
-"#,
-            generated.verifier
+{}"#,
+            generated.verifier,
+            ceiling
+                .map(|c| format!("tools_attach_ttl_ceiling = \"{c}\"\n"))
+                .unwrap_or_default()
         );
         let parsed = config::validate_projection(&projection).expect("projection validates");
 
@@ -98,6 +122,7 @@ tools_attach_ttl = "1h"
                 // Fast ticks so grant expiry is observable inside a test.
                 tick_interval: Duration::from_millis(50),
                 tools_attach_ttl: tools_ttl,
+                tools_attach_ttl_ceiling: parsed.tools_attach_ttl_ceiling,
                 tools_ping_interval,
             },
         );
@@ -448,6 +473,87 @@ async fn tools_mint_honors_requested_ttl_and_rejects_invalid_values() {
 
 #[tokio::test]
 #[ignore = "binds sockets and spawns a PTY child"]
+async fn the_default_ceiling_rejects_above_24h_with_the_cap_in_the_body() {
+    // 24h tools_attach_ttl, default ceiling, absolute 1h: the lease may outlive
+    // the session (it ends with it), exactly as before the ceiling existed.
+    let h = Harness::start_full(
+        Duration::from_secs(86400),
+        None,
+        "1h",
+        openab_pty::tools::PING_INTERVAL,
+    )
+    .await;
+    h.create("def").await;
+    let (status, body) = h.mint_tools_response("def", Some(86401)).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["error"],
+        json!("ttl_secs must be between 1 and 86400 (configured tools_attach_ttl maximum)")
+    );
+    assert_eq!(body["max_ttl_secs"], json!(86400));
+    let (status, body) = h.mint_tools_response("def", Some(0)).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["max_ttl_secs"], json!(86400));
+    let (status, body) = h.mint_tools_response("def", Some(86400)).await;
+    assert_eq!(status, 201, "{body}");
+    assert!(body["expires_in_secs"].as_u64().unwrap() >= 86399);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "binds a port and spawns shells; run with --ignored --test-threads=1"]
+async fn a_raised_ceiling_grants_7d_exactly_when_the_session_outlives_it() {
+    let h = Harness::start_raised(Duration::from_secs(7 * 86400), "30d", "8d").await;
+    h.create("seven").await;
+    let (status, body) = h.mint_tools_response("seven", Some(7 * 86400)).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["expires_in_secs"], json!(604800));
+    assert_eq!(body["ttl_secs"], json!(604800));
+    // Above tools_attach_ttl: 400 naming the actual cap.
+    let (status, body) = h.mint_tools_response("seven", Some(7 * 86400 + 1)).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["max_ttl_secs"], json!(604800));
+    assert!(body["error"].as_str().unwrap().contains("604800"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "binds a port and spawns shells; run with --ignored --test-threads=1"]
+async fn a_raised_ceiling_never_shortens_a_lease_to_the_remaining_session_time() {
+    // absolute 7d: a 7d request cannot fit (the session is already a moment old).
+    let h = Harness::start_raised(Duration::from_secs(7 * 86400), "30d", "7d").await;
+    h.create("short").await;
+    let (status, body) = h.mint_tools_response("short", Some(7 * 86400)).await;
+    assert_eq!(status, 400, "{body}");
+    let cap = body["max_ttl_secs"].as_u64().unwrap();
+    assert!((604790..604800).contains(&cap), "{body}");
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("remaining absolute lifetime"));
+    assert!(body["error"].as_str().unwrap().contains(&cap.to_string()));
+    // The cap the 400 reported is accepted.
+    let (status, body) = h.mint_tools_response("short", Some(cap - 5)).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["expires_in_secs"], json!(cap - 5));
+    h.shutdown().await;
+    // absolute 12h with a raised ceiling: 24h and 7d are refused, 1h is granted.
+    let h = Harness::start_raised(Duration::from_secs(7 * 86400), "30d", "12h").await;
+    h.create("half").await;
+    for ttl in [86400, 7 * 86400] {
+        let (status, body) = h.mint_tools_response("half", Some(ttl)).await;
+        assert_eq!(status, 400, "{ttl}: {body}");
+        let cap = body["max_ttl_secs"].as_u64().unwrap();
+        assert!((43190..=43200).contains(&cap), "{body}");
+    }
+    let (status, body) = h.mint_tools_response("half", Some(3600)).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["expires_in_secs"], json!(3600));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "binds a port and spawns shells; run with --ignored --test-threads=1"]
 async fn the_shell_reaches_a_dialled_in_mac_through_its_loopback_url() {
     let h = Harness::start(Duration::from_secs(60)).await;
     let token = h.create("alpha").await;

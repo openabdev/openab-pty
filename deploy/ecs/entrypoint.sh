@@ -23,8 +23,12 @@ fi
 # need no quote to escape at all.
 die() { echo "openab-pty-entrypoint: $1" >&2; exit 64; }
 
+# Overridable only so deploy/ecs/test-entrypoint.sh can substitute a stub.
+PTY_BIN="${OPENAB_PTY_BIN:-/usr/local/bin/openab-pty}"
+
 for var in PTY_LISTEN PTY_COMMAND PTY_ABSOLUTE_TTL PTY_IDLE_TTL PTY_TOKEN_TTL \
-           PTY_ADMIN_HASH PTY_SEED_DIR PTY_CONFIG_DIR PTY_TOOLS_LISTEN PTY_TOOLS_ATTACH_TTL; do
+           PTY_ADMIN_HASH PTY_SEED_DIR PTY_CONFIG_DIR PTY_TOOLS_LISTEN PTY_TOOLS_ATTACH_TTL \
+           PTY_TOOLS_ATTACH_TTL_CEILING; do
     case ${!var:-} in
         *'"'* | *'\'* | *$'\n'*)
             die "$var must not contain a quote, backslash or newline: it is interpolated into config.toml" ;;
@@ -75,11 +79,12 @@ seed_dir = "${PTY_SEED_DIR:-}"
 # Empty disables the plane; the runtime refuses anything but loopback here.
 tools_listen = "${PTY_TOOLS_LISTEN:-}"
 tools_attach_ttl = "${PTY_TOOLS_ATTACH_TTL:-24h}"
+tools_attach_ttl_ceiling = "${PTY_TOOLS_ATTACH_TTL_CEILING:-24h}"
 EOF
 
 # Fail before serving rather than after: the same validator the runtime applies
 # at startup, so a bad projection is a clear message instead of a crash loop.
-/usr/local/bin/openab-pty --validate-projection "$CONFIG"
+"$PTY_BIN" --validate-projection "$CONFIG"
 
 # The image's startup hook wires its own CLI's config (today: the tools MCP into
 # kiro-cli, #39). The runtime runs it after seeding, so a seeded config is what
@@ -87,6 +92,6 @@ EOF
 # as the local-build deploy/ecs/Dockerfile, just runs without a hook.
 HOOK=/usr/local/libexec/openab-pty/startup-hook
 if [[ -x $HOOK ]]; then
-    exec /usr/local/bin/openab-pty --config "$CONFIG" --startup-hook "$HOOK" "$@"
+    exec "$PTY_BIN" --config "$CONFIG" --startup-hook "$HOOK" "$@"
 fi
-exec /usr/local/bin/openab-pty --config "$CONFIG" "$@"
+exec "$PTY_BIN" --config "$CONFIG" "$@"
