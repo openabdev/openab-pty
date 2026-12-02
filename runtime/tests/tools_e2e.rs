@@ -537,18 +537,22 @@ async fn a_raised_ceiling_never_shortens_a_lease_to_the_remaining_session_time()
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["expires_in_secs"], json!(cap - 5));
     h.shutdown().await;
-    // absolute 12h with a raised ceiling: 24h and 7d are refused, 1h is granted.
+    // absolute 12h with a raised ceiling: 7d is refused with the cap, while
+    // leases of 24h or less behave exactly as before (24h granted, as today).
     let h = Harness::start_raised(Duration::from_secs(7 * 86400), "30d", "12h").await;
     h.create("half").await;
-    for ttl in [86400, 7 * 86400] {
-        let (status, body) = h.mint_tools_response("half", Some(ttl)).await;
-        assert_eq!(status, 400, "{ttl}: {body}");
-        let cap = body["max_ttl_secs"].as_u64().unwrap();
-        assert!((43190..=43200).contains(&cap), "{body}");
-    }
+    let (status, body) = h.mint_tools_response("half", Some(7 * 86400)).await;
+    assert_eq!(status, 400, "{body}");
+    let cap = body["max_ttl_secs"].as_u64().unwrap();
+    assert!((43190..=43200).contains(&cap), "{body}");
+    let (status, body) = h.mint_tools_response("half", Some(86401)).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = h.mint_tools_response("half", Some(86400)).await;
+    assert_eq!(status, 201, "{body}");
+    assert!(body["expires_in_secs"].as_u64().unwrap() >= 86399, "{body}");
     let (status, body) = h.mint_tools_response("half", Some(3600)).await;
     assert_eq!(status, 201, "{body}");
-    assert_eq!(body["expires_in_secs"], json!(3600));
+    assert!(body["expires_in_secs"].as_u64().unwrap() >= 3599, "{body}");
     h.shutdown().await;
 }
 

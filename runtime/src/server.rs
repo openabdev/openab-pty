@@ -1323,7 +1323,16 @@ async fn admin_tools_mint(
             .into_response();
     }
     let max_ttl = state.tools.max_ttl();
-    let raised = state.config.tools_attach_ttl_ceiling > tools::DEFAULT_TOOLS_ATTACH_MAX_TTL;
+    let ttl = request
+        .and_then(|Json(body)| body.ttl_secs)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| tools::DEFAULT_TOOLS_ATTACH_TTL.min(max_ttl));
+    // The strict rule (exact minimum with the session's remaining lifetime,
+    // never silently shortened) applies only to leases above 24h, and only
+    // when the operator raised the ceiling. Leases of 24h or less behave
+    // exactly as before the ceiling existed.
+    let raised = state.config.tools_attach_ttl_ceiling > tools::DEFAULT_TOOLS_ATTACH_MAX_TTL
+        && ttl > tools::DEFAULT_TOOLS_ATTACH_MAX_TTL;
     // One `now` for the check, the grant and the reported expiry (raised mode).
     let now = tokio::time::Instant::now().into_std();
     let deadline = if raised {
@@ -1334,12 +1343,9 @@ async fn admin_tools_mint(
     } else {
         None
     };
-    let ttl = request
-        .and_then(|Json(body)| body.ttl_secs)
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| tools::DEFAULT_TOOLS_ATTACH_TTL.min(max_ttl));
     // Default ceiling: accept iff `ttl <= tools_attach_ttl`, as before. Raised:
-    // accept iff `ttl <= min(tools_attach_ttl, session's remaining lifetime)`.
+    // accept iff `ttl <= min(tools_attach_ttl, session's remaining lifetime)`
+    // (only for ttl above 24h).
     let limit = match deadline {
         Some(deadline) => ttl_limit(now, deadline, max_ttl),
         None => TtlLimit {
