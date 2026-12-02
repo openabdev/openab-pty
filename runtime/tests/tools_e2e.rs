@@ -554,6 +554,15 @@ async fn a_raised_ceiling_never_shortens_a_lease_to_the_remaining_session_time()
     assert_eq!(status, 201, "{body}");
     assert!(body["expires_in_secs"].as_u64().unwrap() >= 3599, "{body}");
     h.shutdown().await;
+    // absolute 1h with a raised ceiling: a 24h mint is granted exactly as at the
+    // default ceiling (the lease may outlive the session; it ends with it).
+    let h = Harness::start_raised(Duration::from_secs(7 * 86400), "30d", "1h").await;
+    h.create("hour").await;
+    let (status, body) = h.mint_tools_response("hour", Some(86400)).await;
+    assert_eq!(status, 201, "{body}");
+    assert!(body["expires_in_secs"].as_u64().unwrap() >= 86399, "{body}");
+    assert_eq!(body["ttl_secs"], json!(86400));
+    h.shutdown().await;
 }
 
 #[tokio::test]
