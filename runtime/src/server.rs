@@ -598,6 +598,8 @@ pub fn tools_router(state: Arc<AppState>) -> Router {
 pub struct AttachQuery {
     /// Monotonic byte cursor for incremental reconnect.
     pub since: Option<u64>,
+    /// Optional maximum replay size in bytes; skipped prefix is reported as a `gap`.
+    pub tail: Option<u64>,
     pub rows: Option<u16>,
     pub cols: Option<u16>,
 }
@@ -670,7 +672,10 @@ async fn attach(
         Err(_) => return (StatusCode::BAD_REQUEST, "rows/cols out of range").into_response(),
     };
 
-    let since = query.since;
+    let replay = ReplayBounds {
+        since: query.since,
+        tail: query.tail,
+    };
     upgrade
         .protocols([PTY_SUBPROTOCOL])
         // Hard protocol-level backstop at twice the accepted size. The in-handler
@@ -681,7 +686,7 @@ async fn attach(
         .max_message_size(2 * MAX_INPUT_FRAME_BYTES)
         .max_frame_size(2 * MAX_INPUT_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            serve_attached(state, socket, name, generation, size, since, peer_label).await;
+            serve_attached(state, socket, name, generation, size, replay, peer_label).await;
         })
 }
 
@@ -705,19 +710,28 @@ fn attach_failure_close_code(error: &Error) -> u16 {
     }
 }
 
+struct ReplayBounds {
+    since: Option<u64>,
+    tail: Option<u64>,
+}
+
 async fn serve_attached(
     state: Arc<AppState>,
     socket: WebSocket,
     name: SessionName,
     generation: crate::Generation,
     size: WindowSize,
-    since: Option<u64>,
+    replay: ReplayBounds,
     peer: String,
 ) {
-    let attached =
-        state
-            .manager
-            .attach_with_replay(&name, generation, size, Some(peer.as_str()), since);
+    let attached = state.manager.attach_with_replay_tail(
+        &name,
+        generation,
+        size,
+        Some(peer.as_str()),
+        replay.since,
+        replay.tail,
+    );
     let (connection, stream_offset) = match attached {
         Ok(pair) => pair,
         Err(error) => {

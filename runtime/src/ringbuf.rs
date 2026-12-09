@@ -53,6 +53,55 @@ pub enum Replay {
     },
 }
 
+impl Replay {
+    /// Bound the replayed byte slice to at most `tail` trailing bytes.
+    ///
+    /// If bytes are skipped, the replay becomes (or remains) [`Replay::Gap`]
+    /// with `bytes_dropped` incremented by the skipped count, while `to_offset`
+    /// stays unchanged so cursor arithmetic remains absolute.
+    pub fn cap_tail(self, tail: u64) -> Self {
+        match self {
+            Replay::Contiguous {
+                mut bytes,
+                to_offset,
+            } => {
+                if (bytes.len() as u64) <= tail {
+                    Replay::Contiguous { bytes, to_offset }
+                } else {
+                    let skip = bytes.len() - tail as usize;
+                    let tail_bytes = bytes.split_off(skip);
+                    Replay::Gap {
+                        bytes_dropped: skip as u64,
+                        bytes: tail_bytes,
+                        to_offset,
+                    }
+                }
+            }
+            Replay::Gap {
+                bytes_dropped,
+                mut bytes,
+                to_offset,
+            } => {
+                if (bytes.len() as u64) <= tail {
+                    Replay::Gap {
+                        bytes_dropped,
+                        bytes,
+                        to_offset,
+                    }
+                } else {
+                    let skip = bytes.len() - tail as usize;
+                    let tail_bytes = bytes.split_off(skip);
+                    Replay::Gap {
+                        bytes_dropped: bytes_dropped.saturating_add(skip as u64),
+                        bytes: tail_bytes,
+                        to_offset,
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl RingBuffer {
     /// Construct from the operator-facing `scrollback_kib` knob.
     pub fn with_scrollback_kib(kib: usize) -> Self {
@@ -479,5 +528,62 @@ mod tests {
         assert_eq!(q.push(b"abc"), Push::DroppedOldest { bytes_dropped: 3 });
         assert!(q.is_empty());
         assert_eq!(q.take_unreported_gap(), Some(3));
+    }
+
+    #[test]
+    fn cap_tail_is_noop_when_missed_fits_within_tail() {
+        let mut r = RingBuffer::new(32);
+        r.write(b"abcdef");
+        assert_eq!(
+            r.read_since(2).cap_tail(4),
+            Replay::Contiguous {
+                bytes: b"cdef".to_vec(),
+                to_offset: 6,
+            }
+        );
+        assert_eq!(
+            r.read_since(2).cap_tail(100),
+            Replay::Contiguous {
+                bytes: b"cdef".to_vec(),
+                to_offset: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn cap_tail_turns_oversized_contiguous_replay_into_gap() {
+        let mut r = RingBuffer::new(32);
+        r.write(b"0123456789");
+        assert_eq!(
+            r.read_since(2).cap_tail(3),
+            Replay::Gap {
+                bytes_dropped: 5,
+                bytes: b"789".to_vec(),
+                to_offset: 10,
+            }
+        );
+        assert_eq!(
+            r.read_since(2).cap_tail(0),
+            Replay::Gap {
+                bytes_dropped: 8,
+                bytes: Vec::new(),
+                to_offset: 10,
+            }
+        );
+    }
+
+    #[test]
+    fn cap_tail_composes_with_ring_eviction_into_one_gap() {
+        let mut r = RingBuffer::new(4);
+        r.write(b"0123456789"); // retains "6789", earliest = 6
+        assert_eq!(
+            r.read_since(1).cap_tail(2),
+            Replay::Gap {
+                // 5 bytes evicted (1..6) + 2 bytes tail-skipped (6..8) = 7 dropped
+                bytes_dropped: 7,
+                bytes: b"89".to_vec(),
+                to_offset: 10,
+            }
+        );
     }
 }

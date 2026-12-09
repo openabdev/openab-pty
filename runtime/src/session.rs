@@ -1410,6 +1410,21 @@ impl SessionManager {
         source: Option<&str>,
         since: Option<u64>,
     ) -> Result<(AttachedConnection, u64), Error> {
+        self.attach_with_replay_tail(name, generation, size, source, since, None)
+    }
+
+    /// Like [`Self::attach_with_replay`], with an optional `tail=<bytes>` cap
+    /// that limits replay to the last `tail` bytes and reports any skipped
+    /// prefix via a `gap` control frame.
+    pub fn attach_with_replay_tail(
+        &self,
+        name: &SessionName,
+        generation: Generation,
+        size: WindowSize,
+        source: Option<&str>,
+        since: Option<u64>,
+        tail: Option<u64>,
+    ) -> Result<(AttachedConnection, u64), Error> {
         let session = match self.get(name) {
             Some(session) => session,
             None => {
@@ -1470,7 +1485,7 @@ impl SessionManager {
             // go to the new subscriber, not into the replay slice.
             let buffer = session.io.buffer.lock();
             stream_offset = buffer.total_written();
-            replay = match since {
+            let base_replay = match since {
                 // An explicit cursor is always honoured within retention;
                 // `read_since` itself reports a gap (and, with retention off, a
                 // full reset) so the client knows to clear and redraw.
@@ -1479,6 +1494,10 @@ impl SessionManager {
                     Some(buffer.read_since(0))
                 }
                 None => None,
+            };
+            replay = match tail {
+                Some(tail_bytes) => base_replay.map(|r| r.cap_tail(tail_bytes)),
+                None => base_replay,
             };
             drop(buffer);
 
@@ -2966,6 +2985,75 @@ mod tests {
         assert_eq!(stream_offset, 6);
         let items = drain(&attached.outbound);
         assert_eq!(collected_bytes(&items), b"def");
+    }
+
+    #[tokio::test]
+    async fn tail_caps_large_replay_with_gap_and_avoids_slow_client_close() {
+        // Default scrollback is 256 KiB; raise to 2 MiB so >1 MiB is retained.
+        let spawner = FakeSpawner::new();
+        let manager = manager_with(
+            spawner.clone(),
+            "scrollback_kib = 2048\nscrollback_replay = true\n",
+            SessionPolicy::default(),
+        );
+        let created = manager
+            .create(name("tailbig"), WindowSize::default())
+            .unwrap();
+
+        let total = 1200 * 1024usize; // > 1 MiB (hard watermark is 1024 KiB)
+        let payload = vec![b'x'; total];
+        spawner.emit(&payload);
+        settle(|| manager.get(&name("tailbig")).unwrap().total_written() == total as u64).await;
+
+        let tail = 65536u64;
+        let (attached, stream_offset) = manager
+            .attach_with_replay_tail(
+                &name("tailbig"),
+                created.generation,
+                WindowSize::default(),
+                None,
+                Some(0),
+                Some(tail),
+            )
+            .unwrap();
+        assert_eq!(stream_offset, total as u64);
+        assert!(
+            attached.outbound.close_code().is_none(),
+            "bounded tail replay must not trigger slow-client close"
+        );
+        let items = drain(&attached.outbound);
+        let gaps: Vec<u64> = items
+            .iter()
+            .filter_map(|item| match item {
+                OutboundItem::Control(ControlEvent::Gap { bytes_dropped }) => Some(*bytes_dropped),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(gaps, vec![total as u64 - tail]);
+        assert_eq!(collected_bytes(&items).len(), tail as usize);
+
+        // Fresh attach (since=None) also honours tail.
+        let (fresh, fresh_offset) = manager
+            .attach_with_replay_tail(
+                &name("tailbig"),
+                created.generation,
+                WindowSize::default(),
+                None,
+                None,
+                Some(128),
+            )
+            .unwrap();
+        assert_eq!(fresh_offset, total as u64);
+        let fresh_items = drain(&fresh.outbound);
+        let fresh_gaps: Vec<u64> = fresh_items
+            .iter()
+            .filter_map(|item| match item {
+                OutboundItem::Control(ControlEvent::Gap { bytes_dropped }) => Some(*bytes_dropped),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fresh_gaps, vec![total as u64 - 128]);
+        assert_eq!(collected_bytes(&fresh_items).len(), 128);
     }
 
     // ---- termination ----------------------------------------------------
