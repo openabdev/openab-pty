@@ -112,8 +112,9 @@ Errors are `{"error":"..."}`, e.g. `no such session: nosuch`,
 ## 4. Attach
 
 ```
-GET /pty/{session}          Authorization: Bearer <attach-token>
-GET /pty/{session}?since=N  resume from stream offset N
+GET /pty/{session}                  Authorization: Bearer <attach-token>
+GET /pty/{session}?since=N          resume from stream offset N
+GET /pty/{session}?since=N&tail=B   cap replay to at most the last B bytes
 ```
 
 First text frame after upgrade:
@@ -127,6 +128,18 @@ First text frame after upgrade:
 - **Keep `stream_offset` and advance it by every payload byte received.** Pass it
   as `?since=` on reconnect to replay only what was missed. The first client
   ignored this and restarted from scratch every time.
+- **Bounded tail replay (`?tail=B`).** Constrained clients (such as mobile
+  clients on slow links) may pass `tail=<bytes>` on any attach — with or without
+  `?since=` — to cap the replay at `B` trailing bytes (recommended default:
+  `65536`). When `missed <= B` (or `tail` is absent), replay is unchanged. When
+  `missed > B`, the runtime skips the leading `missed - B` bytes, emits a single
+  `gap` frame whose `bytes_dropped` equals `missed - B` plus any bytes already
+  evicted from the ring buffer, and replays only the last `B` bytes before live
+  output (`tail=0` skips the entire missed range and emits `gap` with `0`
+  replayed bytes). `stream_offset` in `attach-notice` remains absolute, and a
+  client that declares `tail` **must** reset its emulator (RIS /
+  `resetToInitialState`) on the resulting `gap` before feeding the tail, because
+  the slice can begin mid-escape-sequence.
 - `ephemeral_workspace` must reach the user. The workspace does not survive pod
   replacement, and a terminal looks exactly like a local shell, so the assumption
   runs the other way unless stated.
