@@ -43,6 +43,15 @@ jobs:
       - run: cargo check --locked --all-targets
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # Long idle and absolute TTLs (30 d, 365 d) are the cases no other test
+      # reaches. cargo exits 0 when a filter matches nothing, so this step also
+      # fails unless at least one long_ttl_ test passes.
+      - name: long idle and absolute TTL tests
+        run: |
+          log="$RUNNER_TEMP/long-ttl.log"
+          cargo test --locked long_ttl_ > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -qE 'test result: ok\. [1-9][0-9]* passed' "$log"
       # The e2e suite is #[ignore]d because it binds a port and spawns shells.
       # Running it explicitly is the whole point: it is the only coverage of
       # attach, replay cursors, takeover CAS, renew eviction, restart and
