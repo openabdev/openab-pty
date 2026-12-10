@@ -30,8 +30,8 @@
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use openab_pty::admin_auth::AdminAuthenticator;
-use openab_pty::audit::AuditLogger;
+use openab_pty::admin_auth::{parse_verifier_hash, AdminAuthenticator};
+use openab_pty::audit::{hash_fingerprint, AuditLogger};
 use openab_pty::config::{self, PtyConfig};
 use openab_pty::containment::{self, ContainmentStatus};
 use openab_pty::killdomain::{self, establish_subreaper, KillDomain, TrackingLimits};
@@ -128,11 +128,12 @@ fn main() -> Result<()> {
         );
     }
 
+    let stale_config_days = config::config_file_age_days(&cli.config);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("building the Tokio runtime")?;
-    runtime.block_on(run(projection, cli.startup_hook))
+    runtime.block_on(run(projection, cli.startup_hook, stale_config_days))
 }
 
 fn print_generated_admin_credential() -> Result<()> {
@@ -166,6 +167,22 @@ fn validate_only(path: &PathBuf) -> Result<()> {
                 "  kill_domain_tier        = {}",
                 projection.kill_domain_requirement.as_config_value()
             );
+            if let Ok(verifier) = parse_verifier_hash(&projection.admin_credential_hash) {
+                println!(
+                    "  admin_verifier          = {}",
+                    hash_fingerprint(&verifier)
+                );
+            }
+            println!(
+                "  admin_session_ttl       = {}s",
+                projection.admin_session_ttl.as_secs()
+            );
+            if let Some(days) = config::config_file_age_days(path) {
+                println!(
+                    "  warning                 = config file is {days}d old (>= {}d); consider rotating the bootstrap admin credential (docs/admin-credential-rotation.md)",
+                    config::BOOTSTRAP_CREDENTIAL_ROTATION_WARN_DAYS
+                );
+            }
             // The tier is never surfaced without its guarantee label, here
             // included: `describe()` carries the BEST-EFFORT wording the ADR
             // requires wherever the tier appears.
@@ -188,7 +205,11 @@ fn validate_only(path: &PathBuf) -> Result<()> {
     }
 }
 
-async fn run(projection: PtyConfig, startup_hook: Option<PathBuf>) -> Result<()> {
+async fn run(
+    projection: PtyConfig,
+    startup_hook: Option<PathBuf>,
+    stale_config_days: Option<u64>,
+) -> Result<()> {
     let audit = AuditLogger;
 
     // (3) Kill domain. Reaping first (best effort, never fail-closed), then the
@@ -239,6 +260,14 @@ async fn run(projection: PtyConfig, startup_hook: Option<PathBuf>) -> Result<()>
         "remote admin plane enabled: the credential is the only boundary (no in-container admin \
          socket exists, and locality authorizes nothing)"
     );
+    if let Some(days) = stale_config_days {
+        tracing::warn!(
+            days,
+            verifier = admin.verifier_fingerprint(),
+            "bootstrap admin credential config has not been updated in >= {} days; rotate per docs/admin-credential-rotation.md",
+            config::BOOTSTRAP_CREDENTIAL_ROTATION_WARN_DAYS
+        );
+    }
 
     let policy = SessionPolicy::from_config(&projection);
     let listen = projection.listen.clone();
@@ -252,6 +281,7 @@ async fn run(projection: PtyConfig, startup_hook: Option<PathBuf>) -> Result<()>
         tools_attach_ttl: projection.tools_attach_ttl,
         tools_attach_ttl_ceiling: projection.tools_attach_ttl_ceiling,
         tools_ping_interval: openab_pty::tools::PING_INTERVAL,
+        admin_session_ttl: projection.admin_session_ttl,
     };
     let tools_listen = projection.tools_listen.clone();
 

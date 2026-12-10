@@ -28,7 +28,10 @@
 //! set the `Authorization` header on an upgrade), with the constant-time
 //! comparison living in [`crate::token`] / [`crate::admin_auth`].
 
-use crate::admin_auth::{AdminAuthFailure, AdminAuthenticator, MAX_ADMIN_CREDENTIAL_BYTES};
+use crate::admin_auth::{
+    AdminAuthFailure, AdminAuthenticator, AdminCaller, AdminSessionStore,
+    DEFAULT_ADMIN_SESSION_TTL, MAX_ADMIN_CREDENTIAL_BYTES,
+};
 use crate::audit::{AuditEvent, AuditKind, AuditLogger};
 use crate::close_code;
 use crate::containment::SecretBytes;
@@ -471,6 +474,8 @@ pub struct ServerConfig {
     /// Liveness ping interval on tools-attach sockets. Production uses
     /// [`tools::PING_INTERVAL`]; tests shorten it to observe a liveness close.
     pub tools_ping_interval: Duration,
+    /// Upper bound on short-lived admin session tokens (`POST /admin/auth/sessions`).
+    pub admin_session_ttl: Duration,
 }
 
 impl Default for ServerConfig {
@@ -483,6 +488,7 @@ impl Default for ServerConfig {
             tools_attach_ttl: tools::DEFAULT_TOOLS_ATTACH_MAX_TTL,
             tools_attach_ttl_ceiling: tools::DEFAULT_TOOLS_ATTACH_MAX_TTL,
             tools_ping_interval: tools::PING_INTERVAL,
+            admin_session_ttl: DEFAULT_ADMIN_SESSION_TTL,
         }
     }
 }
@@ -496,6 +502,7 @@ pub struct AppState {
     pub manager: Arc<SessionManager>,
     pub verifier: AttachVerifier,
     pub admin: AdminAuthenticator,
+    pub admin_sessions: AdminSessionStore,
     pub audit: AuditLogger,
     pub config: ServerConfig,
     /// Reverse-attached tools: grants, live Mac sockets, loopback keys. Present
@@ -517,6 +524,7 @@ impl AppState {
         audit: AuditLogger,
         config: ServerConfig,
     ) -> Arc<Self> {
+        let admin_sessions = AdminSessionStore::new(config.admin_session_ttl, audit.clone());
         let tools = Arc::new(
             ToolsHub::new(config.tools_attach_ttl, audit.clone())
                 .with_ping_interval(config.tools_ping_interval),
@@ -525,6 +533,7 @@ impl AppState {
             manager,
             verifier,
             admin,
+            admin_sessions,
             audit,
             config,
             tools,
@@ -554,6 +563,13 @@ impl AppState {
 /// not free, so it waits until something actually consumes it.
 pub fn router(state: Arc<AppState>) -> Router {
     let admin = Router::new()
+        .route(
+            "/admin/auth/sessions",
+            get(admin_auth_list)
+                .post(admin_auth_mint)
+                .delete(admin_auth_revoke_all),
+        )
+        .route("/admin/auth/sessions/{id}", delete(admin_auth_revoke))
         .route("/admin/sessions", get(admin_list).post(admin_create))
         .route("/admin/sessions/{session}", delete(admin_kill))
         .route("/admin/sessions/{session}/renew", post(admin_renew))
@@ -1039,12 +1055,17 @@ fn error_response(error: &Error) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-/// Gate an admin request: `Some(response)` is the rejection to return, `None`
-/// means the credential verified.
+/// Gate an admin request: `Ok(caller)` means the static bootstrap credential or
+/// an active short-lived admin session token verified; `Err(failure)` maps to
+/// HTTP via [`admin_failure_response`].
 ///
 /// Every failure path is audited by [`AdminAuthenticator`] itself, so this only
-/// translates the outcome to HTTP.
-fn admin_gate(state: &Arc<AppState>, headers: &HeaderMap, peer: &SocketAddr) -> Option<Response> {
+/// tracks metrics and returns the auth decision.
+fn admin_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    peer: &SocketAddr,
+) -> Result<AdminCaller, AdminAuthFailure> {
     // Keyed by the peer *address*, not `peer.to_string()`: HTTP gives every
     // request a fresh ephemeral port, so an address:port key would put each
     // attempt in its own bucket and throttle nothing. Same rule and same caveats
@@ -1058,16 +1079,162 @@ fn admin_gate(state: &Arc<AppState>, headers: &HeaderMap, peer: &SocketAddr) -> 
         // backoff nor the concurrency cap ever engaged for the cheapest way there
         // is to hammer this endpoint.
         AbuseMetrics::bump(&state.abuse.admin_auth_failures);
-        return Some(admin_failure_response(
-            state.admin.reject_unauthenticated(Some(&source)),
-        ));
+        return Err(state.admin.reject_unauthenticated(Some(&source)));
     };
-    match state.admin.verify(&mut presented, Some(&source)) {
-        Ok(()) => None,
-        Err(failure) => {
+    state
+        .admin
+        .verify_caller(&mut presented, &state.admin_sessions, Some(&source))
+        .inspect_err(|_| {
             AbuseMetrics::bump(&state.abuse.admin_auth_failures);
-            Some(admin_failure_response(failure))
+        })
+}
+
+fn bootstrap_required_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "bootstrap admin credential required" })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AdminSessionMintRequest {
+    ttl_secs: Option<u64>,
+}
+
+/// `POST /admin/auth/sessions` — mint a short-lived, revocable admin session
+/// token. Requires the static bootstrap credential (`AdminCaller::Session` is
+/// refused with 403 so session tokens cannot self-extend or re-mint).
+async fn admin_auth_mint(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    request: Option<Json<AdminSessionMintRequest>>,
+) -> Response {
+    let caller = match admin_gate(&state, &headers, &peer) {
+        Ok(caller) => caller,
+        Err(failure) => return admin_failure_response(failure),
+    };
+    if caller != AdminCaller::Bootstrap {
+        return bootstrap_required_response();
+    }
+    let max_ttl = state.admin_sessions.max_ttl();
+    let ttl = request
+        .and_then(|Json(body)| body.ttl_secs)
+        .map(Duration::from_secs)
+        .unwrap_or(max_ttl);
+    if ttl.is_zero() || ttl > max_ttl {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "ttl_secs must be between 1 and {} (configured admin_session_ttl maximum)",
+                    max_ttl.as_secs()
+                ),
+                "max_ttl_secs": max_ttl.as_secs(),
+            })),
+        )
+            .into_response();
+    }
+    let source = peer.ip().to_string();
+    match state.admin_sessions.mint(ttl, Some(&source)) {
+        Ok(mut minted) => {
+            let token = String::from_utf8_lossy(minted.plaintext.as_bytes()).into_owned();
+            let expires_in = minted
+                .expires_at
+                .saturating_duration_since(Instant::now())
+                .as_secs();
+            minted.plaintext.zeroize();
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "session_id": minted.id,
+                    "token": token,
+                    "expires_in_secs": expires_in,
+                    "ttl_secs": ttl.as_secs(),
+                })),
+            )
+                .into_response()
         }
+        Err(error) => error_response(&error),
+    }
+}
+
+/// `GET /admin/auth/sessions` — list active short-lived admin sessions.
+async fn admin_auth_list(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
+    }
+    Json(json!({ "sessions": state.admin_sessions.list() })).into_response()
+}
+
+/// `DELETE /admin/auth/sessions` — revoke every active short-lived admin
+/// session. Bootstrap credential only.
+async fn admin_auth_revoke_all(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match admin_gate(&state, &headers, &peer) {
+        Ok(caller) => caller,
+        Err(failure) => return admin_failure_response(failure),
+    };
+    if caller != AdminCaller::Bootstrap {
+        return bootstrap_required_response();
+    }
+    let source = peer.ip().to_string();
+    state.admin_sessions.revoke_all(Some(&source));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `DELETE /admin/auth/sessions/{id}` — revoke one short-lived admin session
+/// (`current` for the caller's own session, or a `session_id` fingerprint when
+/// authenticating with the bootstrap credential).
+async fn admin_auth_revoke(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match admin_gate(&state, &headers, &peer) {
+        Ok(caller) => caller,
+        Err(failure) => return admin_failure_response(failure),
+    };
+    let source = peer.ip().to_string();
+    let target = match (&caller, id.as_str()) {
+        (AdminCaller::Session { id: own_id }, "current") => own_id.as_str(),
+        (AdminCaller::Bootstrap, "current") => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "cannot revoke 'current' when authenticating with the bootstrap credential; pass a session_id or DELETE /admin/auth/sessions"
+                })),
+            )
+                .into_response();
+        }
+        (AdminCaller::Session { id: own_id }, other) if own_id != other => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "admin session tokens may only revoke themselves ('current' or own session_id)"
+                })),
+            )
+                .into_response();
+        }
+        (_, target) => target,
+    };
+    if state.admin_sessions.revoke(target, Some(&source)) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no such admin session: {target}") })),
+        )
+            .into_response()
     }
 }
 
@@ -1089,8 +1256,8 @@ async fn admin_list(
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(response) = admin_gate(&state, &headers, &peer) {
-        return response;
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
     }
     let metrics = state.manager.metrics();
     Json(json!({
@@ -1119,8 +1286,8 @@ async fn admin_create(
     headers: HeaderMap,
     Json(request): Json<CreateRequest>,
 ) -> Response {
-    if let Some(response) = admin_gate(&state, &headers, &peer) {
-        return response;
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
     }
     if state.is_draining() {
         return (
@@ -1149,8 +1316,8 @@ async fn admin_renew(
     Path(session): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(response) = admin_gate(&state, &headers, &peer) {
-        return response;
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
     }
     let name = match SessionName::parse(&session) {
         Ok(name) => name,
@@ -1168,8 +1335,8 @@ async fn admin_restart(
     Path(session): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(response) = admin_gate(&state, &headers, &peer) {
-        return response;
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
     }
     let name = match SessionName::parse(&session) {
         Ok(name) => name,
@@ -1187,8 +1354,8 @@ async fn admin_kill(
     Path(session): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(response) = admin_gate(&state, &headers, &peer) {
-        return response;
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
     }
     let name = match SessionName::parse(&session) {
         Ok(name) => name,
@@ -1319,8 +1486,8 @@ async fn admin_tools_mint(
     headers: HeaderMap,
     request: Option<Json<ToolsMintRequest>>,
 ) -> Response {
-    if let Some(response) = admin_gate(&state, &headers, &peer) {
-        return response;
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
     }
     let name = match SessionName::parse(&session) {
         Ok(name) => name,
@@ -1419,8 +1586,8 @@ async fn admin_tools_revoke(
     Path(session): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(response) = admin_gate(&state, &headers, &peer) {
-        return response;
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
     }
     let name = match SessionName::parse(&session) {
         Ok(name) => name,
@@ -1748,6 +1915,7 @@ fn spawn_ticker(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
             }
             let manager = state.manager.clone();
             state.tools.sweep(|name| manager.get(name).is_some());
+            state.admin_sessions.prune();
         }
     })
 }

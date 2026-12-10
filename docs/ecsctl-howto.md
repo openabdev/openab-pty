@@ -153,7 +153,8 @@ echo "$HASH"   # this goes in the secret
 > **Save `$CRED` somewhere durable before you continue.** It exists only in that
 > shell. AWS stores the hash, the task definition stores the hash, the runtime
 > stores the hash — nothing anywhere holds the plaintext, by design. There is no
-> recovery path, only replacement:
+> recovery path, only rotation per
+> [`admin-credential-rotation.md`](admin-credential-rotation.md):
 >
 > ```bash
 > NEW=$(openssl rand -hex 32)
@@ -270,8 +271,12 @@ IP=100.x.y.z   # from tailscale status
 # Unauthenticated must be 401 -- the credential is the whole boundary
 curl -s -o /dev/null -w "%{http_code}\n" http://$IP:8090/admin/sessions
 
-# Authenticated returns state
-curl -s http://$IP:8090/admin/sessions -H "Authorization: Bearer $CRED"
+# Mint a short-lived admin session token from the bootstrap credential ($CRED)
+ADMIN_TOKEN=$(curl -fsS -X POST http://$IP:8090/admin/auth/sessions \
+  -H "Authorization: Bearer $CRED" | jq -r '.token')
+
+# Routine operations use $ADMIN_TOKEN, not $CRED
+curl -s http://$IP:8090/admin/sessions -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
 A `401` here is a passing result. The admin plane shares the attach listener, so
@@ -282,9 +287,14 @@ that it is unreachable.
 
 ```bash
 curl -s -X POST http://$IP:8090/admin/sessions \
-  -H "Authorization: Bearer $CRED" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"name":"work"}'
 # → {"session":"work","generation":1,"token":"...","token_expires_in_secs":43199}
+
+# Revoke the admin session token when finished
+curl -s -o /dev/null -w "%{http_code}\n" -X DELETE \
+  http://$IP:8090/admin/auth/sessions/current \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
 Then attach with any client written to

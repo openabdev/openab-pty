@@ -14,10 +14,11 @@ client must satisfy; it does not walk a user through using one.
 ## 1. What the client stores
 
 ```
-connection profile = { base URL, admin credential }
+connection profile = { base URL, bootstrap admin credential }
 ```
 
-Two values, in the Keychain. Everything else is derived: session names come from
+Two values, in the Keychain. Everything else is derived: short-lived admin
+session tokens come from `POST /admin/auth/sessions`, session names come from
 the API, attach tokens are minted by the client, stream offsets are tracked in
 memory.
 
@@ -25,6 +26,8 @@ This makes the client the **operator**, which is what the ADR intends by
 "tokens are returned only to the external control client". It does not weaken the
 sandbox: the container holds only a SHA-256 verifier, never the credential, so a
 session child still has nothing to authenticate with.
+See [`../docs/admin-credential-rotation.md`](../docs/admin-credential-rotation.md)
+for rotating the bootstrap credential.
 
 **Two trust levels exist. Pick the second.**
 
@@ -50,9 +53,54 @@ an operator issuing a new token by hand.
 
 ## 3. Admin API
 
-All five require `Authorization: Bearer <admin-credential>`. Missing or wrong
-credentials return `401` with an empty body and are counted against a per-source
-failure throttle.
+Routine admin operations (`/admin/sessions*`, `tools-attach`) should present a
+**short-lived admin session token** minted via `POST /admin/auth/sessions`
+rather than presenting the static bootstrap credential on every request. The
+bootstrap credential remains accepted on `/admin/sessions*` for backwards
+compatibility with existing clients, while `/admin/auth/sessions` mint and
+bulk-revoke operations require the bootstrap credential exclusively (`403` for a
+session token). Missing or wrong credentials return `401` with an empty body
+(or `429` once throttled) and are counted against a per-source failure throttle.
+
+### `POST /admin/auth/sessions` — bootstrap credential only
+
+Mints a short-lived, revocable admin session token (256-bit CSPRNG with
+`oab_adm_` prefix; stored in memory as a SHA-256 hash only). Optional body
+`{"ttl_secs": 3600}`; defaults to `[pty].admin_session_ttl` (`1h`, configurable
+up to `24h`). Zero or above the configured maximum returns `400` with
+`"max_ttl_secs"`.
+
+`201 Created`:
+
+```json
+{ "session_id": "h:0123456789abcdef", "token": "oab_adm_<64 hex>",
+  "expires_in_secs": 3600, "ttl_secs": 3600 }
+```
+
+- `token` is returned **once** and is not retained by the runtime.
+- Presenting a session token to `POST /admin/auth/sessions` returns `403`
+  (session tokens cannot mint new admin sessions).
+
+### `GET /admin/auth/sessions`
+
+Accepts either the bootstrap credential or a valid admin session token. Returns
+active (unexpired) admin sessions:
+
+```json
+{ "sessions": [ { "id": "h:0123456789abcdef", "expires_in_secs": 3592,
+                    "age_secs": 8, "source": "127.0.0.1" } ] }
+```
+
+### `DELETE /admin/auth/sessions/{id}` and `DELETE /admin/auth/sessions`
+
+- `DELETE /admin/auth/sessions/current` (with an admin session token) revokes
+  that session immediately (`204 No Content`). Calling `current` with the
+  bootstrap credential returns `400`.
+- `DELETE /admin/auth/sessions/{id}` revokes a specific `session_id` (`204` or
+  `404`). An admin session token may only revoke itself (`403` for any other
+  `{id}`).
+- `DELETE /admin/auth/sessions` (bootstrap credential only; `403` for a session
+  token) revokes every active admin session immediately (`204`).
 
 ### `GET /admin/sessions`
 
@@ -281,16 +329,18 @@ small-packet TCP over WiFi.
 
 ## 8. Minimum viable client
 
-1. Store `{base URL, admin credential}` in the Keychain
-2. List sessions
-3. Create one if absent
-4. Attach with `Authorization: Bearer`
-5. Track `stream_offset`; reconnect with `?since=`
-6. On `401`, disambiguate per §6 and recover without involving the user
-7. Ping every ~50 ms while focused
-8. Local echo prediction
+1. Store `{base URL, bootstrap admin credential}` in the Keychain
+2. Mint a short-lived admin session token (`POST /admin/auth/sessions`)
+3. List sessions (`Authorization: Bearer <admin-session-token>`)
+4. Create one if absent
+5. Attach with `Authorization: Bearer <attach-token>`
+6. Track `stream_offset`; reconnect with `?since=`
+7. On `401`, disambiguate per §6 and recover without involving the user
+8. Revoke the admin session (`DELETE /admin/auth/sessions/current`) on exit
+9. Ping every ~50 ms while focused
+10. Local echo prediction
 
-Steps 1–6 are "works". Steps 7–8 are "feels good". Never silently swallow input
+Steps 1–8 are "works". Steps 9–10 are "feels good". Never silently swallow input
 into a closed socket — that presented as data corruption when the real cause was
 a takeover.
 
@@ -313,7 +363,7 @@ Three parties, three credentials, none shared:
 
 | Party | Holds | Gets it from |
 |---|---|---|
-| operator (Connect / Remote, or a curl) | admin credential | §1 |
+| operator (Connect / Remote, or a curl) | admin session token (minted from bootstrap credential) | §1, §3 |
 | the Mac | attach **secret** for one session | operator, out of band, after `POST …/tools-attach` |
 | the CLI in the session | per-session loopback **key**, inside the URL | its own environment, set at spawn |
 
@@ -324,9 +374,9 @@ every upgrade with `401`, and the mint endpoint returns `501`.
 ### 9.1 Admin: mint and revoke
 
 ```
-POST   /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin-credential>
+POST   /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin-session-token>
        optional JSON: {"ttl_secs": 14400}
-DELETE /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin-credential>
+DELETE /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin-session-token>
 ```
 
 `POST` → `201`:

@@ -53,9 +53,10 @@ docker run --rm --entrypoint /usr/local/bin/openab-pty \
   ghcr.io/openabdev/openab-pty:pre-beta-kiro --generate-admin-credential
 ```
 
-That prints the credential and its hash. **The credential goes to your client's
-keychain and nowhere else.** Only the hash goes into the cluster. There is no
-recovery path: lose it and you redeploy with a new pair.
+That prints the credential and its hash. **The bootstrap credential goes to your
+client's keychain and nowhere else.** Only the hash goes into the cluster. There
+is no recovery path: lose it and rotate by deploying a new pair per
+[`admin-credential-rotation.md`](admin-credential-rotation.md).
 
 ## 2. Create the namespace and secrets
 
@@ -131,12 +132,27 @@ riding its routes. Apply the opt-in NetworkPolicy and re-run until it times out.
 
 ## 5. Attach
 
-Point a client at the pod's tailnet address on port 8090 with the admin
-credential. The wire protocol is [`../runtime/CLIENT-CONTRACT.md`](../runtime/CLIENT-CONTRACT.md);
-§8 is a minimum viable client.
+Mint a short-lived admin session token from your bootstrap credential (`$CRED`),
+then point your client or `curl` calls at the pod's tailnet address on port
+8090 using that short-lived session token rather than presenting the bootstrap
+credential repeatedly. The wire protocol is
+[`../runtime/CLIENT-CONTRACT.md`](../runtime/CLIENT-CONTRACT.md); §8 is a
+minimum viable client.
 
 ```bash
-tailscale status | grep openab-pty     # find the address
+IP=$(tailscale status | awk '/openab-pty/ {print $1; exit}')
+
+# Mint a short-lived admin session token (default 1h; max 24h):
+ADMIN_TOKEN=$(curl -fsS -X POST \
+  -H "Authorization: Bearer $CRED" \
+  "http://$IP:8090/admin/auth/sessions" | jq -r '.token')
+
+# Routine admin operations use $ADMIN_TOKEN, not $CRED:
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "http://$IP:8090/admin/sessions"
+
+# Revoke the admin session token when finished:
+curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "http://$IP:8090/admin/auth/sessions/current"
 ```
 
 ## 6. Lending a Mac to a session (optional)
@@ -155,19 +171,24 @@ The pod initiates nothing and stores only a hash. Design:
 wire contract: §9 of [`../runtime/CLIENT-CONTRACT.md`](../runtime/CLIENT-CONTRACT.md).
 
 ```bash
-# Mint a four-hour attach secret for session "laptop" (admin credential required).
+# Mint a short-lived admin session token from the bootstrap credential ($CRED):
+ADMIN_TOKEN=$(curl -fsS -X POST \
+  -H "Authorization: Bearer $CRED" \
+  http://<pod-tailnet-ip>:8090/admin/auth/sessions | jq -r '.token')
+
+# Mint a four-hour attach secret for session "laptop" using $ADMIN_TOKEN.
 # Omit the body for the backwards-compatible one-hour default. The image allows
 # up to 24h (`PTY_TOOLS_ATTACH_TTL` is the operator ceiling). Longer leases need
 # the operator to raise `PTY_TOOLS_ATTACH_TTL_CEILING` (up to 365d, default 24h),
 # `PTY_TOOLS_ATTACH_TTL` and `PTY_ABSOLUTE_TTL` together.
-curl -s -X POST -H "Authorization: Bearer $CRED" \
+curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" -d '{"ttl_secs":14400}' \
   http://<pod-tailnet-ip>:8090/admin/sessions/laptop/tools-attach
 # → {"secret":"…","verifier":"sha256:…","expires_in_secs":14400,
 #    "ttl_secs":14400,"attach":"/tools/attach/laptop"}
 # Hand the secret to the Mac; it dials ws://<pod-tailnet-ip>:8090/tools/attach/laptop
 # with `Authorization: Bearer <secret>`. Revoke any time:
-curl -s -X DELETE -H "Authorization: Bearer $CRED" \
+curl -s -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" \
   http://<pod-tailnet-ip>:8090/admin/sessions/laptop/tools-attach
 ```
 

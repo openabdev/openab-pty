@@ -40,6 +40,8 @@ pub enum AuditKind {
     SessionRestart,
     AttachAuthFailure,
     AdminAuthFailure,
+    AdminSessionMinted,
+    AdminSessionRevoked,
     TakeoverAnomaly,
     Tier1SurvivorDetected,
     TokenRevoked,
