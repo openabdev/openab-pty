@@ -83,6 +83,7 @@ impl Harness {
             audit.clone(),
         )
         .expect("admin authenticator");
+        let admin_session_ttl = parsed.admin_session_ttl;
         let policy = SessionPolicy::from_config(&parsed);
         let manager = SessionManager::new(parsed, policy, tokens, audit.clone(), kill, spawner)
             .expect("session manager");
@@ -106,6 +107,7 @@ impl Harness {
                 tools_attach_ttl: Duration::from_secs(60),
                 tools_attach_ttl_ceiling: openab_pty::tools::DEFAULT_TOOLS_ATTACH_MAX_TTL,
                 tools_ping_interval: openab_pty::tools::PING_INTERVAL,
+                admin_session_ttl,
             },
         );
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -851,6 +853,14 @@ async fn validate_projection_accepts_a_delivered_projection() {
         stdout.contains("BEST-EFFORT"),
         "the kill-domain tier must carry its best-effort label wherever it is surfaced: {stdout}"
     );
+    assert!(
+        stdout.contains("admin_verifier          = h:"),
+        "the validator must print the verifier fingerprint: {stdout}"
+    );
+    assert!(
+        stdout.contains("admin_session_ttl       = 3600s"),
+        "the validator must print admin_session_ttl: {stdout}"
+    );
     let _ = std::fs::remove_file(path);
 }
 
@@ -922,4 +932,140 @@ async fn validate_projection_rejects_a_poisoned_projection() {
         );
         let _ = std::fs::remove_file(path);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Short-lived admin sessions
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "binds a socket and spawns a PTY child"]
+async fn admin_session_tokens_mint_operate_and_revoke_end_to_end() {
+    let h = Harness::start(Duration::from_secs(60)).await;
+
+    // 1. Unauthenticated / wrong credential cannot mint an admin session.
+    let (status, _) = h.request("POST", "/admin/auth/sessions", None, None).await;
+    assert_eq!(status, 401);
+    let (status, _) = h
+        .request("POST", "/admin/auth/sessions", Some("wrong-secret"), None)
+        .await;
+    assert!(status == 401 || status == 429, "got {status}");
+
+    // 2. Bootstrap credential mints a short-lived admin session token.
+    let (status, minted) = h
+        .admin("POST", "/admin/auth/sessions", Some(r#"{"ttl_secs":300}"#))
+        .await;
+    assert_eq!(status, 201, "mint failed: {minted}");
+    let session_id = minted["session_id"].as_str().unwrap().to_owned();
+    let admin_token = minted["token"].as_str().unwrap().to_owned();
+    assert!(session_id.starts_with("h:"));
+    assert!(admin_token.starts_with("oab_adm_"));
+    assert_eq!(minted["ttl_secs"], serde_json::json!(300));
+
+    // 3. Routine operations use the short-lived session token (not bootstrap).
+    let (status, list) = h
+        .request("GET", "/admin/sessions", Some(&admin_token), None)
+        .await;
+    assert_eq!(status, 200, "list failed: {list}");
+    let (status, created) = h
+        .request(
+            "POST",
+            "/admin/sessions",
+            Some(&admin_token),
+            Some(r#"{"name":"ops","rows":24,"cols":80}"#),
+        )
+        .await;
+    assert_eq!(status, 200, "create failed: {created}");
+    let pty_token = created["token"].as_str().unwrap().to_owned();
+    let mut socket = attach_with_header(h.addr, "ops", &pty_token)
+        .await
+        .connected();
+    let notice = next_control(&mut socket).await;
+    assert_eq!(notice["type"], serde_json::json!("attach-notice"));
+    drop(socket);
+
+    // 4. Privilege separation: a session token cannot mint another session or
+    // revoke all sessions, and cannot revoke another session's id.
+    let (status, _) = h
+        .request("POST", "/admin/auth/sessions", Some(&admin_token), None)
+        .await;
+    assert_eq!(status, 403);
+    let (status, _) = h
+        .request("DELETE", "/admin/auth/sessions", Some(&admin_token), None)
+        .await;
+    assert_eq!(status, 403);
+
+    // 5. Revoke own session (`current`) and verify it is immediately dead.
+    let (status, _) = h
+        .request(
+            "DELETE",
+            "/admin/auth/sessions/current",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+    assert_eq!(status, 204);
+    let (status, _) = h
+        .request("GET", "/admin/sessions", Some(&admin_token), None)
+        .await;
+    assert_eq!(status, 401);
+
+    // 6. Bootstrap can list, revoke by id, and revoke all active sessions.
+    let (_, second) = h.admin("POST", "/admin/auth/sessions", None).await;
+    let second_id = second["session_id"].as_str().unwrap().to_owned();
+    let second_tok = second["token"].as_str().unwrap().to_owned();
+    let (status, active) = h.admin("GET", "/admin/auth/sessions", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(active["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(active["sessions"][0]["id"], serde_json::json!(second_id));
+
+    let (status, _) = h
+        .admin("DELETE", &format!("/admin/auth/sessions/{second_id}"), None)
+        .await;
+    assert_eq!(status, 204);
+    let (status, _) = h
+        .request("GET", "/admin/sessions", Some(&second_tok), None)
+        .await;
+    assert_eq!(status, 401);
+
+    let (_, third) = h.admin("POST", "/admin/auth/sessions", None).await;
+    let third_tok = third["token"].as_str().unwrap().to_owned();
+    let (status, _) = h.admin("DELETE", "/admin/auth/sessions", None).await;
+    assert_eq!(status, 204);
+    let (status, _) = h
+        .request("GET", "/admin/sessions", Some(&third_tok), None)
+        .await;
+    assert_eq!(status, 401);
+
+    // Bootstrap cleans up the session created by the short-lived token.
+    let (status, _) = h.admin("DELETE", "/admin/sessions/ops", None).await;
+    assert_eq!(status, 200);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "binds a socket and sleeps 1s for token expiry"]
+async fn admin_session_tokens_expire_after_bounded_ttl() {
+    let h = Harness::start(Duration::from_secs(60)).await;
+    let (status, minted) = h
+        .admin("POST", "/admin/auth/sessions", Some(r#"{"ttl_secs":1}"#))
+        .await;
+    assert_eq!(status, 201, "mint failed: {minted}");
+    let token = minted["token"].as_str().unwrap().to_owned();
+
+    let (status, _) = h
+        .request("GET", "/admin/sessions", Some(&token), None)
+        .await;
+    assert_eq!(status, 200);
+
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let (status, _) = h
+        .request("GET", "/admin/sessions", Some(&token), None)
+        .await;
+    assert_eq!(status, 401);
+
+    let (status, active) = h.admin("GET", "/admin/auth/sessions", None).await;
+    assert_eq!(status, 200);
+    assert!(active["sessions"].as_array().unwrap().is_empty());
+    h.shutdown().await;
 }

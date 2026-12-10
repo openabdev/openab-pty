@@ -36,6 +36,16 @@ pub const MAX_ADMIN_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
 /// Upper bound on tracked failure sources: per-source state must not itself be a
 /// memory vector, so the map is bounded and evicts.
 pub const MAX_TRACKED_ADMIN_SOURCES: usize = 256;
+/// Default lifetime of a short-lived admin session token minted from the
+/// bootstrap credential.
+pub const DEFAULT_ADMIN_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
+/// Hard ceiling on `[pty].admin_session_ttl` and per-mint `ttl_secs`.
+pub const MAX_ADMIN_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Upper bound on concurrent live short-lived admin sessions in memory.
+pub const MAX_ADMIN_SESSIONS: usize = 64;
+/// Prefix distinguishing a short-lived admin session token from the static
+/// bootstrap credential and per-session PTY attach tokens.
+pub const ADMIN_SESSION_TOKEN_PREFIX: &str = "oab_adm_";
 /// How long a source's failure history outlives its block. Longer than the block,
 /// so escalation still means something across a slow guessing loop; short enough
 /// that an operator who mistyped once is not counted against an hour later.
@@ -55,6 +65,210 @@ pub enum AdminAuthFailure {
     Throttled { retry_after: Duration },
     Busy,
     TooLarge,
+}
+
+/// Authenticated caller kind returned by [`AdminAuthenticator::verify_caller`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminCaller {
+    /// Authenticated directly with the static bootstrap credential.
+    Bootstrap,
+    /// Authenticated with a short-lived, revocable admin session token.
+    Session { id: String },
+}
+
+/// One-time result of minting an admin session token. The plaintext is held in
+/// [`SecretBytes`] and must be zeroized immediately after writing the HTTP
+/// response; the store retains only its SHA-256 hash.
+pub struct MintedAdminSession {
+    pub id: String,
+    pub plaintext: SecretBytes,
+    pub expires_at: Instant,
+}
+
+/// Redacted metadata for an active short-lived admin session.
+#[derive(Clone, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct AdminSessionInfo {
+    pub id: String,
+    pub expires_in_secs: u64,
+    pub age_secs: u64,
+    pub source: String,
+}
+
+#[derive(Clone)]
+struct StoredAdminSession {
+    id: String,
+    hash: [u8; 32],
+    issued_at: Instant,
+    expires_at: Instant,
+    source: String,
+}
+
+/// In-memory store for short-lived, revocable admin session tokens.
+///
+/// Mirrors [`crate::token::TokenStore`]: 256-bit CSPRNG tokens stored solely as
+/// SHA-256 hashes, constant-time comparison, bounded capacity, and explicit
+/// revocation.
+#[derive(Clone)]
+pub struct AdminSessionStore {
+    entries: Arc<parking_lot::Mutex<Vec<StoredAdminSession>>>,
+    max_ttl: Duration,
+    audit: AuditLogger,
+}
+
+impl AdminSessionStore {
+    pub fn new(max_ttl: Duration, audit: AuditLogger) -> Self {
+        Self {
+            entries: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            max_ttl,
+            audit,
+        }
+    }
+
+    pub fn max_ttl(&self) -> Duration {
+        self.max_ttl
+    }
+
+    /// Mint a new short-lived admin session token with bounded `ttl`.
+    pub fn mint(&self, ttl: Duration, source: Option<&str>) -> Result<MintedAdminSession, Error> {
+        if ttl.is_zero() || ttl > self.max_ttl {
+            return Err(Error::Other(format!(
+                "admin session TTL must be between 1 and {} seconds",
+                self.max_ttl.as_secs()
+            )));
+        }
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw)
+            .map_err(|e| Error::Other(format!("OS RNG failed while minting admin session: {e}")))?;
+        let mut encoded = Vec::with_capacity(ADMIN_SESSION_TOKEN_PREFIX.len() + 64);
+        encoded.extend_from_slice(ADMIN_SESSION_TOKEN_PREFIX.as_bytes());
+        for byte in raw {
+            encoded.extend_from_slice(format!("{byte:02x}").as_bytes());
+        }
+        zero_array(&mut raw);
+
+        // Hash the full encoded token presented on Authorization: Bearer.
+        let hash: [u8; 32] = Sha256::digest(&encoded).into();
+        let id = hash_fingerprint(&hash);
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        let source_label = source.unwrap_or("unknown").to_string();
+
+        {
+            let mut entries = self.entries.lock();
+            entries.retain(|entry| entry.expires_at > now);
+            if entries.len() >= MAX_ADMIN_SESSIONS {
+                return Err(Error::CapacityExceeded {
+                    limit: MAX_ADMIN_SESSIONS,
+                });
+            }
+            entries.push(StoredAdminSession {
+                id: id.clone(),
+                hash,
+                issued_at: now,
+                expires_at,
+                source: source_label.clone(),
+            });
+        }
+
+        self.audit.record(
+            AuditEvent::new(AuditKind::AdminSessionMinted)
+                .fingerprint(id.clone())
+                .source(source_label)
+                .detail(format!("ttl_secs={}", ttl.as_secs())),
+        );
+        Ok(MintedAdminSession {
+            id,
+            plaintext: SecretBytes::new(encoded),
+            expires_at,
+        })
+    }
+
+    /// Constant-time check against all unexpired admin session hashes, pruning
+    /// expired entries while holding the lock.
+    pub fn verify_digest_at(&self, candidate: &[u8; 32], now: Instant) -> Option<String> {
+        let mut entries = self.entries.lock();
+        entries.retain(|entry| entry.expires_at > now);
+        let mut matched: Option<String> = None;
+        for entry in entries.iter() {
+            if bool::from(candidate.as_slice().ct_eq(&entry.hash)) {
+                matched = Some(entry.id.clone());
+            }
+        }
+        matched
+    }
+
+    /// Verify and immediately erase a presented session token.
+    pub fn verify(&self, presented: &mut SecretBytes) -> Option<String> {
+        let digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        presented.zeroize();
+        self.verify_digest_at(&digest, Instant::now())
+    }
+
+    /// Snapshot metadata for all active (unexpired) admin sessions.
+    pub fn list(&self) -> Vec<AdminSessionInfo> {
+        let now = Instant::now();
+        let mut entries = self.entries.lock();
+        entries.retain(|entry| entry.expires_at > now);
+        entries
+            .iter()
+            .map(|entry| AdminSessionInfo {
+                id: entry.id.clone(),
+                expires_in_secs: entry.expires_at.saturating_duration_since(now).as_secs(),
+                age_secs: now.saturating_duration_since(entry.issued_at).as_secs(),
+                source: entry.source.clone(),
+            })
+            .collect()
+    }
+
+    /// Revoke one admin session by its fingerprint `id`.
+    pub fn revoke(&self, id: &str, source: Option<&str>) -> bool {
+        let now = Instant::now();
+        let removed = {
+            let mut entries = self.entries.lock();
+            entries.retain(|entry| entry.expires_at > now);
+            entries
+                .iter()
+                .position(|entry| entry.id == id)
+                .map(|pos| entries.remove(pos))
+        };
+        if let Some(entry) = removed {
+            self.audit.record(
+                AuditEvent::new(AuditKind::AdminSessionRevoked)
+                    .fingerprint(entry.id)
+                    .source(source.unwrap_or("unknown"))
+                    .detail("revoked"),
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Revoke every active admin session. Returns the number revoked.
+    pub fn revoke_all(&self, source: Option<&str>) -> usize {
+        let now = Instant::now();
+        let drained: Vec<StoredAdminSession> = {
+            let mut entries = self.entries.lock();
+            entries.retain(|entry| entry.expires_at > now);
+            entries.drain(..).collect()
+        };
+        let count = drained.len();
+        for entry in drained {
+            self.audit.record(
+                AuditEvent::new(AuditKind::AdminSessionRevoked)
+                    .fingerprint(entry.id)
+                    .source(source.unwrap_or("unknown"))
+                    .detail("revoked_all"),
+            );
+        }
+        count
+    }
+
+    /// Drop expired entries during periodic maintenance.
+    pub fn prune(&self) {
+        let now = Instant::now();
+        self.entries.lock().retain(|entry| entry.expires_at > now);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,6 +379,29 @@ impl AdminAuthenticator {
         presented: &mut SecretBytes,
         source: Option<&str>,
     ) -> Result<(), AdminAuthFailure> {
+        self.verify_with(presented, None, source).map(|_| ())
+    }
+
+    /// Verify a presented bearer token against the static bootstrap credential
+    /// first, then against active short-lived admin sessions.
+    ///
+    /// Both share the same 1 KiB length bound, concurrency semaphore, immediate
+    /// zeroization, and per-source failure throttle.
+    pub fn verify_caller(
+        &self,
+        presented: &mut SecretBytes,
+        sessions: &AdminSessionStore,
+        source: Option<&str>,
+    ) -> Result<AdminCaller, AdminAuthFailure> {
+        self.verify_with(presented, Some(sessions), source)
+    }
+
+    fn verify_with(
+        &self,
+        presented: &mut SecretBytes,
+        sessions: Option<&AdminSessionStore>,
+        source: Option<&str>,
+    ) -> Result<AdminCaller, AdminAuthFailure> {
         if presented.len() > MAX_ADMIN_CREDENTIAL_BYTES {
             presented.zeroize();
             return Err(self.count_or_throttle(
@@ -183,13 +420,19 @@ impl AdminAuthenticator {
             return Err(AdminAuthFailure::Busy);
         };
 
-        let candidate = Sha256::digest(presented.as_bytes());
+        let candidate: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
         presented.zeroize();
         if bool::from(candidate.as_slice().ct_eq(&self.verifier)) {
             // Success clears this source's bucket only. Clearing every bucket
             // would let one caller's success reset another caller's block.
             self.failures.lock().remove(&source_key(source));
-            return Ok(());
+            return Ok(AdminCaller::Bootstrap);
+        }
+        if let Some(id) =
+            sessions.and_then(|store| store.verify_digest_at(&candidate, Instant::now()))
+        {
+            self.failures.lock().remove(&source_key(source));
+            return Ok(AdminCaller::Session { id });
         }
 
         Err(self.count_or_throttle(source, "invalid_credential", AdminAuthFailure::Invalid))
@@ -572,5 +815,86 @@ mod tests {
         )
         .is_err());
         assert!(parse_verifier_hash("sha256:0123").is_err());
+    }
+
+    #[test]
+    fn admin_session_tokens_are_hash_only_short_lived_and_revocable() {
+        let generated = AdminAuthenticator::generate();
+        let auth =
+            AdminAuthenticator::from_verifier_hash(&generated.verifier, AuditLogger).unwrap();
+        let store = AdminSessionStore::new(Duration::from_secs(60), AuditLogger);
+
+        assert!(store.mint(Duration::ZERO, Some("127.0.0.1")).is_err());
+        assert!(store
+            .mint(Duration::from_secs(61), Some("127.0.0.1"))
+            .is_err());
+
+        let mut minted = store
+            .mint(Duration::from_secs(30), Some("127.0.0.1"))
+            .unwrap();
+        let token = minted.plaintext.as_bytes().to_vec();
+        minted.plaintext.zeroize();
+        assert!(std::str::from_utf8(&token)
+            .unwrap()
+            .starts_with(ADMIN_SESSION_TOKEN_PREFIX));
+        assert_eq!(token.len(), ADMIN_SESSION_TOKEN_PREFIX.len() + 64);
+
+        let mut presented = SecretBytes::new(token.clone());
+        assert_eq!(
+            auth.verify_caller(&mut presented, &store, Some("127.0.0.1")),
+            Ok(AdminCaller::Session {
+                id: minted.id.clone()
+            })
+        );
+        assert!(presented.as_bytes().iter().all(|b| *b == 0));
+
+        let listed = store.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, minted.id);
+
+        // Revoking removes the only stored hash and invalidates the token immediately.
+        assert!(store.revoke(&minted.id, Some("127.0.0.1")));
+        assert!(!store.revoke(&minted.id, Some("127.0.0.1")));
+        let mut revoked = SecretBytes::new(token);
+        assert_eq!(
+            auth.verify_caller(&mut revoked, &store, Some("127.0.0.1")),
+            Err(AdminAuthFailure::Invalid)
+        );
+        assert!(revoked.as_bytes().iter().all(|b| *b == 0));
+
+        // Bootstrap credential remains recognized distinctly.
+        let mut boot = SecretBytes::from_slice(generated.plaintext.as_bytes());
+        assert_eq!(
+            auth.verify_caller(&mut boot, &store, Some("127.0.0.1")),
+            Ok(AdminCaller::Bootstrap)
+        );
+    }
+
+    #[test]
+    fn admin_session_tokens_expire_and_cannot_exceed_capacity() {
+        let store = AdminSessionStore::new(Duration::from_secs(60), AuditLogger);
+        let minted = store
+            .mint(Duration::from_millis(5), Some("127.0.0.1"))
+            .unwrap();
+        let token = minted.plaintext.as_bytes().to_vec();
+        std::thread::sleep(Duration::from_millis(15));
+        let mut expired = SecretBytes::new(token);
+        assert!(store.verify(&mut expired).is_none());
+        assert!(expired.as_bytes().iter().all(|b| *b == 0));
+        assert!(store.list().is_empty());
+
+        for _ in 0..MAX_ADMIN_SESSIONS {
+            store
+                .mint(Duration::from_secs(60), Some("127.0.0.1"))
+                .unwrap();
+        }
+        assert!(matches!(
+            store.mint(Duration::from_secs(60), Some("127.0.0.1")),
+            Err(Error::CapacityExceeded {
+                limit: MAX_ADMIN_SESSIONS
+            })
+        ));
+        assert_eq!(store.revoke_all(Some("127.0.0.1")), MAX_ADMIN_SESSIONS);
+        assert!(store.list().is_empty());
     }
 }

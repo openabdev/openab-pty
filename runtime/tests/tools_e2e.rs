@@ -127,6 +127,7 @@ tools_attach_ttl = "1h"
                 tools_attach_ttl: tools_ttl,
                 tools_attach_ttl_ceiling: parsed.tools_attach_ttl_ceiling,
                 tools_ping_interval,
+                admin_session_ttl: parsed.admin_session_ttl,
             },
         );
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

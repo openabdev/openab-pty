@@ -27,12 +27,16 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 run
 grep -qx 'tools_attach_ttl_ceiling = "24h"' "$work/cfg/config.toml" \
     || fail "default ceiling is not rendered as 24h"
+grep -qx 'admin_session_ttl = "1h"' "$work/cfg/config.toml" \
+    || fail "default admin_session_ttl is not rendered as 1h"
 
-run PTY_TOOLS_ATTACH_TTL=7d PTY_TOOLS_ATTACH_TTL_CEILING=30d
+run PTY_TOOLS_ATTACH_TTL=7d PTY_TOOLS_ATTACH_TTL_CEILING=30d PTY_ADMIN_SESSION_TTL=4h
 grep -qx 'tools_attach_ttl_ceiling = "30d"' "$work/cfg/config.toml" \
     || fail "PTY_TOOLS_ATTACH_TTL_CEILING override is not rendered"
 grep -qx 'tools_attach_ttl = "7d"' "$work/cfg/config.toml" \
     || fail "PTY_TOOLS_ATTACH_TTL override is not rendered"
+grep -qx 'admin_session_ttl = "4h"' "$work/cfg/config.toml" \
+    || fail "PTY_ADMIN_SESSION_TTL override is not rendered"
 
 set +e
 run PTY_TOOLS_ATTACH_TTL_CEILING='30d"

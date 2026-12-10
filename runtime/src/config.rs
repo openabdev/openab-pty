@@ -15,8 +15,12 @@ use crate::session::{MISSED_PINGS_BEFORE_DETACHED, PING_INTERVAL, TTL_WARNING_LE
 use crate::Error;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use toml::Value;
+
+/// Age after which a static on-disk projection triggers a rotation reminder for
+/// the bootstrap admin credential verifier.
+pub const BOOTSTRAP_CREDENTIAL_ROTATION_WARN_DAYS: u64 = 90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillDomainRequirement {
@@ -88,6 +92,9 @@ pub struct PtyConfig {
     /// it is `24h` the runtime behaves exactly as before; raising it also
     /// enforces `min(tools_attach_ttl, session's remaining absolute TTL)`.
     pub tools_attach_ttl_ceiling: Duration,
+    /// Upper bound on short-lived admin session tokens minted from the
+    /// bootstrap credential (`1s..=24h`, default `1h`).
+    pub admin_session_ttl: Duration,
 }
 
 const PTY_KEYS: &[&str] = &[
@@ -108,6 +115,7 @@ const PTY_KEYS: &[&str] = &[
     "tools_listen",
     "tools_attach_ttl",
     "tools_attach_ttl_ceiling",
+    "admin_session_ttl",
 ];
 
 /// Parse and fail-closed validate a delivered PTY projection.
@@ -176,6 +184,7 @@ pub fn validate_projection(input: &str) -> Result<PtyConfig, Error> {
         tools_listen: string_with_default(pty, "tools_listen", "")?.to_string(),
         tools_attach_ttl: duration_with_default(pty, "tools_attach_ttl", "24h")?,
         tools_attach_ttl_ceiling: duration_with_default(pty, "tools_attach_ttl_ceiling", "24h")?,
+        admin_session_ttl: duration_with_default(pty, "admin_session_ttl", "1h")?,
         kill_domain_requirement: parse_kill_domain(string_with_default(
             pty,
             "kill_domain_tier",
@@ -191,6 +200,22 @@ pub fn validate_projection(input: &str) -> Result<PtyConfig, Error> {
 pub fn validate_projection_file(path: impl AsRef<Path>) -> Result<PtyConfig, Error> {
     let content = std::fs::read_to_string(path)?;
     validate_projection(&content)
+}
+
+/// Return whole days elapsed since `modified` if it is at least
+/// [`BOOTSTRAP_CREDENTIAL_ROTATION_WARN_DAYS`].
+pub fn stale_config_age_days(modified: SystemTime, now: SystemTime) -> Option<u64> {
+    let days = now.duration_since(modified).ok()?.as_secs() / 86_400;
+    (days >= BOOTSTRAP_CREDENTIAL_ROTATION_WARN_DAYS).then_some(days)
+}
+
+/// Check the on-disk projection's modification timestamp for rotation staleness.
+/// Ephemeral container boots rewrite `/tmp/openab-pty/config.toml` every start
+/// and return `None`; static host deployments with an untouched projection older
+/// than 90 days surface a reminder.
+pub fn config_file_age_days(path: impl AsRef<Path>) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    stale_config_age_days(modified, SystemTime::now())
 }
 
 fn reject_unsafe_values(value: &Value) -> Result<(), Error> {
@@ -413,6 +438,14 @@ fn validate_lifecycle(config: &PtyConfig) -> Result<(), Error> {
                 format!("tools_attach_ttl must not exceed tools_attach_ttl_ceiling ({ceiling:?})")
             },
         ));
+    }
+    if config.admin_session_ttl.is_zero()
+        || config.admin_session_ttl > crate::admin_auth::MAX_ADMIN_SESSION_TTL
+    {
+        return Err(Error::Config(format!(
+            "admin_session_ttl must be between 1s and 24h, got {:?}",
+            config.admin_session_ttl
+        )));
     }
     if !config.tools_listen.is_empty() && !crate::server::bind_is_loopback(&config.tools_listen) {
         // Fail closed. The tools listener carries no credential of its own: its
@@ -784,5 +817,35 @@ admin_credential_hash = "{HASH}"
                 requirement
             );
         }
+    }
+
+    #[test]
+    fn admin_session_ttl_defaults_to_1h_and_is_bounded_by_24h() {
+        let default_cfg = validate_projection(&valid()).unwrap();
+        assert_eq!(
+            default_cfg.admin_session_ttl,
+            crate::admin_auth::DEFAULT_ADMIN_SESSION_TTL
+        );
+
+        let custom = validate_projection(&format!("{}admin_session_ttl = \"4h\"\n", valid()))
+            .expect("4h admin_session_ttl is within 24h");
+        assert_eq!(custom.admin_session_ttl, Duration::from_secs(4 * 3600));
+
+        let err = validate_projection(&format!("{}admin_session_ttl = \"25h\"\n", valid()))
+            .expect_err("above 24h must fail closed");
+        assert!(err.to_string().contains("admin_session_ttl"), "{err}");
+    }
+
+    #[test]
+    fn stale_config_age_warns_only_at_or_above_threshold() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(200 * 86_400);
+        let fresh = now - Duration::from_secs(89 * 86_400 + 86_399);
+        assert_eq!(stale_config_age_days(fresh, now), None);
+
+        let boundary = now - Duration::from_secs(90 * 86_400);
+        assert_eq!(stale_config_age_days(boundary, now), Some(90));
+
+        let old = now - Duration::from_secs(120 * 86_400);
+        assert_eq!(stale_config_age_days(old, now), Some(120));
     }
 }

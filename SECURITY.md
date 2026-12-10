@@ -30,9 +30,11 @@ vulnerability:
    attaches to a session it was not minted for, outlives its TTL, survives session
    revocation, or can be used to derive another token, is a vulnerability. Tokens
    carry no signing key by design.
-3. **The admin credential is never recoverable from the runtime.** Only a
-   `sha256:` hash is configured, compared in constant time. A path that leaks the
-   credential, or that allows authentication without it, is a vulnerability.
+3. **The bootstrap admin credential is never recoverable from the runtime.** Only a
+   `sha256:` hash is configured, compared in constant time; short-lived admin
+   session tokens minted from it are also stored hash-only in memory and are
+   explicitly revocable. A path that leaks the credential or session token, or
+   that allows authentication without it, is a vulnerability.
 4. **The shell holds no ambient authority.** `uid 1000`, no `sudo`, no
    service-account token, no host credentials, read-only root filesystem,
    ephemeral workspace. A path to `root`, to the host, to cloud credentials, or to

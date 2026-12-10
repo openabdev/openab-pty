@@ -28,7 +28,7 @@ PTY_BIN="${OPENAB_PTY_BIN:-/usr/local/bin/openab-pty}"
 
 for var in PTY_LISTEN PTY_COMMAND PTY_ABSOLUTE_TTL PTY_IDLE_TTL PTY_TOKEN_TTL \
            PTY_ADMIN_HASH PTY_SEED_DIR PTY_CONFIG_DIR PTY_TOOLS_LISTEN PTY_TOOLS_ATTACH_TTL \
-           PTY_TOOLS_ATTACH_TTL_CEILING; do
+           PTY_TOOLS_ATTACH_TTL_CEILING PTY_ADMIN_SESSION_TTL; do
     case ${!var:-} in
         *'"'* | *'\'* | *$'\n'*)
             die "$var must not contain a quote, backslash or newline: it is interpolated into config.toml" ;;
@@ -80,6 +80,7 @@ seed_dir = "${PTY_SEED_DIR:-}"
 tools_listen = "${PTY_TOOLS_LISTEN:-}"
 tools_attach_ttl = "${PTY_TOOLS_ATTACH_TTL:-24h}"
 tools_attach_ttl_ceiling = "${PTY_TOOLS_ATTACH_TTL_CEILING:-24h}"
+admin_session_ttl = "${PTY_ADMIN_SESSION_TTL:-1h}"
 EOF
 
 # Fail before serving rather than after: the same validator the runtime applies
