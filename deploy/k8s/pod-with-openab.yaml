@@ -101,11 +101,15 @@ spec:
         - name: PTY_MAX_SESSIONS
           value: "3"
         - name: PTY_ABSOLUTE_TTL
-          value: 12h
+          value: 366d
         - name: PTY_IDLE_TTL
-          value: 8h
+          value: 365d
         - name: PTY_TOOLS_LISTEN
           value: 127.0.0.1:8091
+        - name: PTY_TOOLS_ATTACH_TTL
+          value: 365d
+        - name: PTY_TOOLS_ATTACH_TTL_CEILING
+          value: 365d
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true

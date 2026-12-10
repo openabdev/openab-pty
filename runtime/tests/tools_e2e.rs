@@ -567,6 +567,89 @@ async fn a_raised_ceiling_never_shortens_a_lease_to_the_remaining_session_time()
 
 #[tokio::test]
 #[ignore = "binds a port and spawns shells; run with --ignored --test-threads=1"]
+async fn a_raised_365d_ceiling_honors_7d_and_365d_leases_end_to_end() {
+    let year = 365 * 86400;
+    let seven_days = 7 * 86400;
+    let h = Harness::start_raised(Duration::from_secs(year), "365d", "366d").await;
+    let pty_token = h.create("long-lease").await;
+    let url = h.shell_tools_url("long-lease", &pty_token).await;
+
+    // 365d computer-side maximum fits cleanly under a 366d absolute session TTL.
+    let (status, year_mint) = h.mint_tools_response("long-lease", Some(year)).await;
+    assert_eq!(status, 201, "{year_mint}");
+    assert_eq!(year_mint["ttl_secs"], json!(year));
+    assert!(year_mint["expires_in_secs"].as_u64().unwrap() >= year - 1);
+
+    // Mint a 7d lease, attach a Mac, describe it, invoke a tool, and revoke.
+    let (status, seven_mint) = h.mint_tools_response("long-lease", Some(seven_days)).await;
+    assert_eq!(status, 201, "{seven_mint}");
+    assert_eq!(seven_mint["ttl_secs"], json!(seven_days));
+    assert!(seven_mint["expires_in_secs"].as_u64().unwrap() >= seven_days - 1);
+    let secret = seven_mint["secret"].as_str().unwrap().to_owned();
+
+    let mac = fake_mac(h.addr, "long-lease", &secret, "7d")
+        .await
+        .expect("7d tools attach accepted");
+
+    let mut tools = Vec::new();
+    for _ in 0..50 {
+        let (_, list) = mcp_post(&url, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
+        tools = list["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if tools.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(tools.len(), 3, "expected Mac tools + instance_status");
+
+    // Describe on both the admin plane and loopback instance_status (>24h remaining).
+    let (status, listing) = h.admin("GET", "/admin/sessions", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(listing["tools"]["long-lease"]["attached"], json!(true));
+    assert!(
+        listing["tools"]["long-lease"]["grant_expires_in_secs"]
+            .as_u64()
+            .unwrap()
+            > 86400
+    );
+    let (_, status_call) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"instance_status","arguments":{}}}),
+    )
+    .await;
+    assert!(
+        status_call["result"]["structuredContent"]["grant_expires_in_secs"]
+            .as_u64()
+            .unwrap()
+            > 86400
+    );
+
+    let (_, call) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":"req-7d","method":"tools/call","params":{"name":"echo","arguments":{"text":"past-24h"}}}),
+    )
+    .await;
+    assert_eq!(call["result"]["content"][0]["text"], json!("past-24h"));
+
+    let (status, _) = h
+        .admin("DELETE", "/admin/sessions/long-lease/tools-attach", None)
+        .await;
+    assert_eq!(status, 204);
+    assert_eq!(mac.await.unwrap(), close_code::TOOLS_REVOKED);
+    assert_eq!(
+        fake_mac(h.addr, "long-lease", &secret, "after-revoke")
+            .await
+            .err(),
+        Some(401)
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "binds a port and spawns shells; run with --ignored --test-threads=1"]
 async fn the_shell_reaches_a_dialled_in_mac_through_its_loopback_url() {
     let h = Harness::start(Duration::from_secs(60)).await;
     let token = h.create("alpha").await;
