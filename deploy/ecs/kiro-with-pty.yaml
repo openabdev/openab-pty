@@ -170,8 +170,10 @@ spec:
         PTY_COMMAND: /usr/bin/bash
         HOME: /workspace
         PTY_MAX_SESSIONS: "3"
-        PTY_ABSOLUTE_TTL: 12h
-        PTY_IDLE_TTL: 8h
+        PTY_ABSOLUTE_TTL: 366d
+        PTY_IDLE_TTL: 365d
+        PTY_TOOLS_ATTACH_TTL: 365d
+        PTY_TOOLS_ATTACH_TTL_CEILING: 365d
       secrets:
         PTY_ADMIN_HASH: "arn:aws:secretsmanager:us-east-1:123456789012:secret:openab-pty/fargate-AbCdEf:PTY_ADMIN_HASH::"
       mountPoints:

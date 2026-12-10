@@ -18,9 +18,12 @@ use openab_pty::session::{
 };
 use openab_pty::token::TokenStore;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite;
 
@@ -563,6 +566,89 @@ async fn a_raised_ceiling_never_shortens_a_lease_to_the_remaining_session_time()
     assert_eq!(status, 201, "{body}");
     assert!(body["expires_in_secs"].as_u64().unwrap() >= 86399, "{body}");
     assert_eq!(body["ttl_secs"], json!(86400));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "binds a port and spawns shells; run with --ignored --test-threads=1"]
+async fn a_raised_365d_ceiling_honors_7d_and_365d_leases_end_to_end() {
+    let year = 365 * 86400;
+    let seven_days = 7 * 86400;
+    let h = Harness::start_raised(Duration::from_secs(year), "365d", "366d").await;
+    let pty_token = h.create("long-lease").await;
+    let url = h.shell_tools_url("long-lease", &pty_token).await;
+
+    // 365d computer-side maximum fits cleanly under a 366d absolute session TTL.
+    let (status, year_mint) = h.mint_tools_response("long-lease", Some(year)).await;
+    assert_eq!(status, 201, "{year_mint}");
+    assert_eq!(year_mint["ttl_secs"], json!(year));
+    assert!(year_mint["expires_in_secs"].as_u64().unwrap() >= year - 1);
+
+    // Mint a 7d lease, attach a Mac, describe it, invoke a tool, and revoke.
+    let (status, seven_mint) = h.mint_tools_response("long-lease", Some(seven_days)).await;
+    assert_eq!(status, 201, "{seven_mint}");
+    assert_eq!(seven_mint["ttl_secs"], json!(seven_days));
+    assert!(seven_mint["expires_in_secs"].as_u64().unwrap() >= seven_days - 1);
+    let secret = seven_mint["secret"].as_str().unwrap().to_owned();
+
+    let mac = fake_mac(h.addr, "long-lease", &secret, "7d")
+        .await
+        .expect("7d tools attach accepted");
+
+    let mut tools = Vec::new();
+    for _ in 0..50 {
+        let (_, list) = mcp_post(&url, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
+        tools = list["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if tools.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(tools.len(), 3, "expected Mac tools + instance_status");
+
+    // Describe on both the admin plane and loopback instance_status (>24h remaining).
+    let (status, listing) = h.admin("GET", "/admin/sessions", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(listing["tools"]["long-lease"]["attached"], json!(true));
+    assert!(
+        listing["tools"]["long-lease"]["grant_expires_in_secs"]
+            .as_u64()
+            .unwrap()
+            > 86400
+    );
+    let (_, status_call) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"instance_status","arguments":{}}}),
+    )
+    .await;
+    assert!(
+        status_call["result"]["structuredContent"]["grant_expires_in_secs"]
+            .as_u64()
+            .unwrap()
+            > 86400
+    );
+
+    let (_, call) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":"req-7d","method":"tools/call","params":{"name":"echo","arguments":{"text":"past-24h"}}}),
+    )
+    .await;
+    assert_eq!(call["result"]["content"][0]["text"], json!("past-24h"));
+
+    let (status, _) = h
+        .admin("DELETE", "/admin/sessions/long-lease/tools-attach", None)
+        .await;
+    assert_eq!(status, 204);
+    assert_eq!(mac.await.unwrap(), close_code::TOOLS_REVOKED);
+    assert_eq!(
+        fake_mac(h.addr, "long-lease", &secret, "after-revoke")
+            .await
+            .err(),
+        Some(401)
+    );
     h.shutdown().await;
 }
 
@@ -1154,4 +1240,357 @@ async fn one_static_endpoint_routes_each_session_by_its_bearer_key() {
     let _ = mac_a.await;
     let _ = mac_b.await;
     h.shutdown().await;
+}
+
+/// Issue openabdev/openab-pty#90: pin verifier-only storage for tools attach.
+/// Mints a grant against a real `openab-pty` process with isolated pod state
+/// dirs and asserts:
+/// 1. `POST /admin/sessions/{s}/tools-attach` returns `secret` once and
+///    `verifier` (`sha256:...`).
+/// 2. Neither `GET /admin/sessions`, stdout/stderr logs, child session env, nor
+///    any file under the pod's state dirs (`HOME`, `TMPDIR`, `etc`, `seed`)
+///    contains the plaintext secret (or raw verifier digest).
+/// 3. Wrong secret of the exact same length gets `401`, replaying the stored
+///    `verifier` (`sha256:...`) or its 64-hex digest gets `401`, and the valid
+///    secret attaches (`101`).
+#[tokio::test]
+#[ignore = "spawns openab-pty, binds sockets, and inspects logs and state dirs"]
+async fn tools_attach_persists_and_exposes_only_verifier_not_secret() {
+    struct ChildGuard {
+        child: std::process::Child,
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_files(&path, out);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    let pod_root = tempfile::tempdir().expect("create pod root");
+    let pod_home = pod_root.path().join("home");
+    let pod_tmp = pod_root.path().join("tmp");
+    let pod_etc = pod_root.path().join("etc");
+    let pod_seed = pod_root.path().join("seed");
+    std::fs::create_dir_all(pod_home.join(".openab")).unwrap();
+    std::fs::create_dir_all(&pod_tmp).unwrap();
+    std::fs::create_dir_all(&pod_etc).unwrap();
+    std::fs::create_dir_all(&pod_seed).unwrap();
+
+    let generated = AdminAuthenticator::generate();
+    let admin_cred =
+        String::from_utf8(generated.plaintext.as_bytes().to_vec()).expect("hex admin cred");
+    let config_path = pod_etc.join("config.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"[pty]
+enabled = true
+listen = "127.0.0.1:0"
+tls_terminated_upstream = true
+command = "/bin/sh"
+max_sessions = 4
+absolute_session_ttl = "1h"
+scrollback_kib = 1024
+scrollback_replay = false
+admin_credential_hash = "{}"
+tools_listen = "127.0.0.1:0"
+tools_attach_ttl = "1h"
+seed_dir = "{}"
+"#,
+            generated.verifier,
+            pod_seed.display()
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_openab-pty"));
+    cmd.arg("--config")
+        .arg(&config_path)
+        .env("HOME", &pod_home)
+        .env("TMPDIR", &pod_tmp)
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn openab-pty");
+
+    let log_buf = Arc::new(Mutex::new(String::new()));
+    for stream in [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let sink = log_buf.clone();
+        std::thread::spawn(move || {
+            let mut reader = stream;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+        });
+    }
+    let _guard = ChildGuard { child };
+
+    let deadline = Instant::now() + IO_TIMEOUT;
+    let addr: SocketAddr = loop {
+        let snapshot = log_buf.lock().unwrap().clone();
+        if snapshot.contains("tools plane enabled") {
+            if let Some(line) = snapshot
+                .lines()
+                .find(|l| l.contains("openab-pty listening"))
+            {
+                if let Some(idx) = line.find("127.0.0.1:") {
+                    let rest = &line[idx + "127.0.0.1:".len()..];
+                    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(port) = digits.parse::<u16>() {
+                        break SocketAddr::from(([127, 0, 0, 1], port));
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "openab-pty did not start listening in time:\n{snapshot}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // 1. Create session and mint a tools attach grant.
+    let (status, create_raw) = http_request(
+        addr,
+        "POST",
+        "/admin/sessions",
+        Some(&admin_cred),
+        Some(r#"{"name":"verifier-check","rows":24,"cols":80}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "create failed: {create_raw}");
+    let create_json: Value = serde_json::from_str(&create_raw).unwrap();
+    let pty_token = create_json["token"].as_str().unwrap().to_owned();
+
+    let (status, mint_raw) = http_request(
+        addr,
+        "POST",
+        "/admin/sessions/verifier-check/tools-attach",
+        Some(&admin_cred),
+        None,
+    )
+    .await;
+    assert_eq!(status, 201, "mint failed: {mint_raw}");
+    let mint_json: Value = serde_json::from_str(&mint_raw).unwrap();
+    let secret = mint_json["secret"].as_str().unwrap().to_owned();
+    let verifier = mint_json["verifier"].as_str().unwrap().to_owned();
+    assert_eq!(secret.len(), 64);
+    let expected_hex = hex::encode(Sha256::digest(secret.as_bytes()));
+    assert_eq!(verifier, format!("sha256:{expected_hex}"));
+
+    // 2. GET /admin/sessions must expose grant metadata without secret or verifier.
+    let (status, list_raw) =
+        http_request(addr, "GET", "/admin/sessions", Some(&admin_cred), None).await;
+    assert_eq!(status, 200);
+    let list_json: Value = serde_json::from_str(&list_raw).unwrap();
+    assert_eq!(list_json["tools"]["verifier-check"]["granted"], json!(true));
+    assert!(!list_raw.contains(&secret), "GET exposed plaintext secret");
+    assert!(!list_raw.contains(&verifier), "GET exposed verifier");
+    assert!(
+        !list_raw.contains(&expected_hex),
+        "GET exposed raw verifier digest"
+    );
+
+    // 3. Negative attach tests (3 probes < 5-failure ban threshold):
+    //    (a) wrong secret of the exact same length -> 401
+    let mut wrong_same_len = secret.clone().into_bytes();
+    wrong_same_len[0] = if wrong_same_len[0] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    let wrong_same_len = String::from_utf8(wrong_same_len).unwrap();
+    assert_eq!(wrong_same_len.len(), secret.len());
+    assert_eq!(
+        ws_connect(
+            &format!("ws://{addr}/tools/attach/verifier-check"),
+            ("authorization", format!("Bearer {wrong_same_len}"))
+        )
+        .await
+        .err(),
+        Some(401),
+        "wrong same-length secret must return 401"
+    );
+
+    //    (b) replaying the stored verifier (`sha256:...`) as bearer secret -> 401
+    assert_eq!(
+        ws_connect(
+            &format!("ws://{addr}/tools/attach/verifier-check"),
+            ("authorization", format!("Bearer {verifier}"))
+        )
+        .await
+        .err(),
+        Some(401),
+        "replaying sha256: verifier string must return 401"
+    );
+
+    //    (c) replaying the stored 64-hex digest alone as bearer secret -> 401
+    assert_eq!(
+        ws_connect(
+            &format!("ws://{addr}/tools/attach/verifier-check"),
+            ("authorization", format!("Bearer {expected_hex}"))
+        )
+        .await
+        .err(),
+        Some(401),
+        "replaying raw verifier digest must return 401"
+    );
+
+    // 4. Correct secret attaches cleanly, and GET /admin/sessions still leaks nothing.
+    let mac = fake_mac(addr, "verifier-check", &secret, "ok")
+        .await
+        .expect("correct secret must attach");
+    let (status, list_attached_raw) =
+        http_request(addr, "GET", "/admin/sessions", Some(&admin_cred), None).await;
+    assert_eq!(status, 200);
+    let list_attached: Value = serde_json::from_str(&list_attached_raw).unwrap();
+    assert_eq!(
+        list_attached["tools"]["verifier-check"]["attached"],
+        json!(true)
+    );
+    assert!(!list_attached_raw.contains(&secret));
+    assert!(!list_attached_raw.contains(&verifier));
+    assert!(!list_attached_raw.contains(&expected_hex));
+
+    // 5. Child shell environment does not hold the tools-attach secret.
+    let mut pty_ws = ws_connect(
+        &format!("ws://{addr}/pty/verifier-check"),
+        ("authorization", format!("Bearer {pty_token}")),
+    )
+    .await
+    .expect("pty attach");
+    let _ = next_text(&mut pty_ws).await;
+    pty_ws
+        .send(tungstenite::Message::Binary(
+            b"env; echo ENV_CHECK_DONE\n".to_vec().into(),
+        ))
+        .await
+        .unwrap();
+    let mut env_dump = Vec::new();
+    loop {
+        let msg = tokio::time::timeout(IO_TIMEOUT, pty_ws.next())
+            .await
+            .expect("env dump timeout")
+            .expect("pty ws closed")
+            .expect("pty ws error");
+        if let tungstenite::Message::Binary(bytes) = msg {
+            env_dump.extend_from_slice(&bytes);
+            if String::from_utf8_lossy(&env_dump).contains("ENV_CHECK_DONE") {
+                break;
+            }
+        }
+    }
+    let _ = pty_ws.close(None).await;
+    let env_text = String::from_utf8_lossy(&env_dump);
+    assert!(
+        !env_text.contains(&secret),
+        "child shell environment leaked attach secret"
+    );
+    assert!(
+        !env_text.contains(&expected_hex),
+        "child shell environment leaked verifier digest"
+    );
+
+    // 6. Revoke and verify close code.
+    let (status, _) = http_request(
+        addr,
+        "DELETE",
+        "/admin/sessions/verifier-check/tools-attach",
+        Some(&admin_cred),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert_eq!(mac.await.unwrap(), close_code::TOOLS_REVOKED);
+
+    let (status, _) = http_request(
+        addr,
+        "DELETE",
+        "/admin/sessions/verifier-check",
+        Some(&admin_cred),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // 7. Logs never contain plaintext secret or raw verifier digest (only fingerprint).
+    let logs = log_buf.lock().unwrap().clone();
+    assert!(
+        logs.contains("ToolsGrantMinted"),
+        "expected audit mint event in logs:\n{logs}"
+    );
+    assert!(
+        logs.contains("ToolsAuthFailure"),
+        "expected audit failure event in logs:\n{logs}"
+    );
+    assert!(
+        logs.contains("ToolsGrantRevoked"),
+        "expected audit revoke event in logs:\n{logs}"
+    );
+    assert!(
+        !logs.contains(&secret),
+        "plaintext secret leaked into runtime logs:\n{logs}"
+    );
+    assert!(
+        !logs.contains(&expected_hex),
+        "raw verifier digest leaked into runtime logs:\n{logs}"
+    );
+
+    // 8. Files under pod state dirs (HOME, TMPDIR, etc, seed) never contain secret/verifier.
+    let mut files = Vec::new();
+    collect_files(pod_root.path(), &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected at least config.toml in pod_root"
+    );
+    for file in files {
+        let content = std::fs::read(&file).unwrap_or_default();
+        let text = String::from_utf8_lossy(&content);
+        assert!(
+            !text.contains(&secret),
+            "plaintext secret persisted under pod state dir: {}",
+            file.display()
+        );
+        assert!(
+            !text.contains(&verifier),
+            "verifier persisted under pod state dir: {}",
+            file.display()
+        );
+        assert!(
+            !text.contains(&expected_hex),
+            "raw verifier digest persisted under pod state dir: {}",
+            file.display()
+        );
+    }
 }

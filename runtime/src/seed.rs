@@ -5,8 +5,9 @@
 //! The extraction layer below is vendored from OpenAB, not written here:
 //!
 //! - source: `openabdev/openab`, `crates/openab-core/src/pre_seed.rs`
-//! - upstream commit: `6abb6a3f8113272a1d3369b8228bb8a1fef567be`
-//! - upstream file sha256: `c2da4b66a5ad3949a17797f1619592fb0f3e22ad085166c377048643706a2847`
+//! - upstream commit: `91c349f4f6ff2f3790979c0f2d0f019d18d6a2e0`
+//! - upstream file sha256: `59a5514b5b136c911c4007d4bd6cabfbc93cec55613d307aab2efaab15445816`
+//! - vendored region sha256: `80b5378025d8264a26a93fe2013691df052373608a6f1c8c6fa4d8422c044c74`
 //!
 //! It is copied rather than depended on because openab-pty was split out of that
 //! monorepo deliberately, and a git dependency back onto it would re-couple the
@@ -29,13 +30,33 @@
 //!    gzip magic bytes and errors otherwise, where upstream fell through to zip.
 //! 2. **The tarball limits are parameters**, as upstream's zip limits already were.
 //!    Without that, the budget tests need a 500 MB fixture to prove anything.
-//! 3. **Error text says `seed:`** rather than `seed:`. This runtime has no
+//! 3. **Error text says `seed:`** rather than `hooks.pre_seed:`. This runtime has no
 //!    hooks, and a message naming a concept that does not exist here would send a
 //!    reader looking for config that is not there.
+//! 4. **Refused escaping tar entries are skipped before chmod (`97ced44`).**
+//!    `extract_tarball_budgeted` checks `if !entry.unpack_in(dest)? { ... continue; }`
+//!    and re-verifies `normalize_path(&out_path).starts_with(normalize_path(dest))`
+//!    before `set_permissions`, preventing an escaping entry from chmodding a file
+//!    outside `dest`.
+//! 5. **Pre-existing destination symlinks are removed before writes (`740febc`).**
+//!    `move_recursive` unlinks any pre-existing symlink at `dst_path` before the
+//!    directory (`create_dir_all`) or file-copy fallback branches, preventing writes
+//!    through a destination symlink outside `target`.
+//! 6. **Decompressed reader ceiling and non-atomic doc (`8f93089`).**
+//!    `extract_tarball_budgeted` wraps `GzDecoder::new(data).take(ceiling)` where
+//!    `ceiling = max_extracted_bytes + max_file_count * 1024` so GNU longname /
+//!    PAX pseudo-entries cannot bypass the byte budget; `extract_and_apply`
+//!    explicitly documents non-atomicity on POSIX merge-into-populated-target.
 //!
-//! There is deliberately no fourth deviation. `% n == 0` was tried in place of
-//! `is_multiple_of`, on the theory that the pinned `rust:1-bookworm` builder might
-//! predate the intrinsic. Clippy runs with `-D warnings` and rejects the manual
+//! Note: upstream commit `91c349f4` ("fix(deps): bump zip 2.4.2 -> 9.1.2 for
+//! zip2 CVEs (#1580)") touched only `extract_zip_budgeted` and the zip
+//! `extract_rejects_path_traversal` test; the extraction layer vendored here
+//! (`extract_and_apply` tarball path, `symlink_escapes`, `normalize_path`,
+//! `create_symlink`, `move_recursive`, and budget constants) was unchanged.
+//!
+//! Note: `% n == 0` was also tried in place of `is_multiple_of` and deliberately
+//! not kept as a deviation, on the theory that the pinned `rust:1-bookworm` builder
+//! might predate the intrinsic. Clippy runs with `-D warnings` and rejects the manual
 //! form outright, and upstream already ships `is_multiple_of` and builds in that
 //! same base -- so the caution cost a CI failure and bought nothing.
 //!
@@ -50,6 +71,7 @@ use std::path::Path;
 use std::time::Instant;
 use tracing::warn;
 
+// === BEGIN VENDORED EXTRACTION ===
 /// Cap on total extracted bytes, guarding against a decompression bomb.
 const DEFAULT_MAX_EXTRACTED_BYTES: u64 = 500 * 1024 * 1024;
 
@@ -383,6 +405,7 @@ fn move_recursive(src: &Path, dst: &Path, deadline: Instant) -> anyhow::Result<(
 
     Ok(())
 }
+// === END VENDORED EXTRACTION ===
 
 // ===========================================================================
 // Below here is not vendored. Everything above comes from OpenAB; this part is
@@ -1355,5 +1378,84 @@ mod tests {
         // Zero budget: the deadline has passed before the first archive is read.
         let err = apply_dir(dir.path(), target.path(), std::time::Duration::ZERO).unwrap_err();
         assert!(format!("{err:#}").contains("timed out"));
+    }
+
+    #[test]
+    fn vendored_extraction_matches_recorded_baseline_and_exceptions() {
+        use sha2::{Digest, Sha256};
+
+        let src = include_str!("seed.rs").replace("\r\n", "\n");
+        let begin_marker = "// === BEGIN VENDORED EXTRACTION ===\n";
+        let end_marker = "// === END VENDORED EXTRACTION ===\n";
+
+        let begin = src
+            .find(begin_marker)
+            .expect("missing BEGIN VENDORED EXTRACTION marker");
+        assert_eq!(
+            src.matches(begin_marker).count(),
+            1,
+            "duplicate BEGIN VENDORED EXTRACTION marker"
+        );
+        let end = src
+            .find(end_marker)
+            .expect("missing END VENDORED EXTRACTION marker");
+        assert_eq!(
+            src.matches(end_marker).count(),
+            1,
+            "duplicate END VENDORED EXTRACTION marker"
+        );
+        assert!(begin < end, "vendored extraction markers out of order");
+
+        let header = &src[..begin];
+        let extract_hex = |label: &str, expected_len: usize| -> String {
+            let prefix = format!("//! - {label}: `");
+            let line = header
+                .lines()
+                .find(|l| l.starts_with(&prefix))
+                .unwrap_or_else(|| panic!("missing `{label}` in runtime/src/seed.rs header"));
+            let rest = &line[prefix.len()..];
+            let end_tick = rest
+                .find('`')
+                .unwrap_or_else(|| panic!("unterminated backtick for `{label}`"));
+            let val = &rest[..end_tick];
+            assert_eq!(
+                val.len(),
+                expected_len,
+                "{label} must be {expected_len} hex chars, got {val:?}"
+            );
+            assert!(
+                val.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+                "{label} must be lowercase hex, got {val:?}"
+            );
+            val.to_string()
+        };
+
+        let _upstream_commit = extract_hex("upstream commit", 40);
+        let _upstream_sha256 = extract_hex("upstream file sha256", 64);
+        let recorded_vendored_sha256 = extract_hex("vendored region sha256", 64);
+
+        // Ensure deliberate deviations section documents explicit exceptions (1..=6).
+        let dev_header = "//! ## Deliberate deviations from upstream";
+        assert!(
+            header.contains(dev_header),
+            "missing `Deliberate deviations from upstream` header section"
+        );
+        for idx in 1..=6 {
+            assert!(
+                header.contains(&format!("//! {idx}. **")),
+                "missing documented deviation #{idx} in module header"
+            );
+        }
+
+        let vendored_region = &src[begin + begin_marker.len()..end];
+        let actual_vendored_sha256 = hex::encode(Sha256::digest(vendored_region.as_bytes()));
+        assert_eq!(
+            actual_vendored_sha256, recorded_vendored_sha256,
+            "vendored extraction layer in runtime/src/seed.rs has diverged from the \
+             recorded baseline without an explicit, recorded exception + updated \
+             `vendored region sha256` (expected {recorded_vendored_sha256}, actual \
+             {actual_vendored_sha256})"
+        );
     }
 }

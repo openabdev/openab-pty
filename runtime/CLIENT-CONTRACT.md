@@ -397,14 +397,20 @@ DELETE /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin
   grant is renewed: mint before expiry, hand over the new secret.
 - Omit the body (or omit `ttl_secs`) for a **one-hour** grant. Connect/Remote
   request one of 1/2/4/12/24 hours (or longer, where the operator allows it) by sending seconds. `tools_attach_ttl` is the
-  operator's ceiling, default **24h** (env `PTY_TOOLS_ATTACH_TTL`) and hard-capped at 24h unless the operator raises
-  `tools_attach_ttl_ceiling`; it is not the default lease. `ttl_secs = 0` or a request above that ceiling is `400` with an
+  operator's ceiling, default **24h** in bare TOML projections (env `PTY_TOOLS_ATTACH_TTL`) and hard-capped at 24h unless
+  `tools_attach_ttl_ceiling` is raised; it is not the default lease. The shipped
+  container images and deployment manifests set `PTY_TOOLS_ATTACH_TTL_CEILING=365d`,
+  `PTY_TOOLS_ATTACH_TTL=365d`, `PTY_ABSOLUTE_TTL=366d`, and `PTY_IDLE_TTL=365d` to
+  align with `openab-computer`'s 365-day configurable lease maximum (while the
+  computer daemon keeps its own 24h default unless raised with `--max-lease`). `ttl_secs = 0` or a request above the configured ceiling is `400` with an
   error naming the maximum — never a successful response with a silent shorter
   lease. The session's own absolute TTL can still end it first.
   A `400` also carries the cap as `"max_ttl_secs": <u64>` beside `"error"`, so a
   client can show it and retry with a value that fits.
-  **Longer leases are opt-in.** `[pty].tools_attach_ttl_ceiling` (default `24h`;
-  `24h..=365d`; env `PTY_TOOLS_ATTACH_TTL_CEILING` in the image) is the operator's
+  **Longer leases are opt-in in bare TOML projections and enabled in the shipped
+  deployments.** `[pty].tools_attach_ttl_ceiling` (default `24h` when omitted
+  from a bare `config.toml`; `24h..=365d`; env `PTY_TOOLS_ATTACH_TTL_CEILING` in
+  the image, set to `365d` in `Dockerfile` and `deploy/`) is the operator's
   permission to exceed 24h, and `tools_attach_ttl` may not exceed it. At the
   default, nothing changes: 24h is the hard maximum and the session's absolute
   TTL still ends a lease without a `400`. Once the ceiling is above 24h, a
