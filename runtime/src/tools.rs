@@ -1226,4 +1226,150 @@ mod tests {
         );
         assert_eq!(detach_reason(1000), "closed");
     }
+
+    #[test]
+    fn grant_store_holds_only_sha256_verifier_and_rejects_replayed_verifier() {
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let s = session("verifier-only");
+        let minted = hub.mint(&s).unwrap();
+        let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec()).unwrap();
+        assert_eq!(secret.len(), 64);
+        assert!(minted.verifier.starts_with("sha256:"));
+
+        let expected_hash = sha256(secret.as_bytes());
+        assert_eq!(
+            minted.verifier,
+            format!("sha256:{}", hex::encode(expected_hash))
+        );
+
+        // Inspect the stored grant record directly: it contains only the SHA-256
+        // digest, never the plaintext secret (or its raw hex-decoded bytes).
+        let stored_hash = hub.grants.lock().get(&s).unwrap().hash;
+        assert_eq!(stored_hash, expected_hash);
+        assert_ne!(stored_hash.as_slice(), secret.as_bytes());
+        assert_ne!(hex::encode(stored_hash), secret);
+        assert_ne!(
+            stored_hash.as_slice(),
+            hex::decode(&secret).unwrap().as_slice()
+        );
+
+        // Admin-visible GET summary exposes neither the secret nor the verifier.
+        let summary = hub.summary().to_string();
+        assert!(!summary.contains(&secret));
+        assert!(!summary.contains(&minted.verifier));
+        assert!(!summary.contains(&hex::encode(stored_hash)));
+
+        // Wrong secret of the exact same length (64 hex chars) is rejected.
+        let mut wrong_same_len = secret.as_bytes().to_vec();
+        wrong_same_len[0] = if wrong_same_len[0] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        assert_eq!(wrong_same_len.len(), secret.len());
+        let mut presented = SecretBytes::new(wrong_same_len);
+        assert!(matches!(
+            hub.verify(&s, &mut presented, "test"),
+            Err(Error::Unauthorized)
+        ));
+
+        // Negative replay tests: attempting to replay any form of the stored
+        // verifier record as a bearer secret must fail.
+        let mut replay_prefixed = SecretBytes::new(minted.verifier.as_bytes().to_vec());
+        assert!(matches!(
+            hub.verify(&s, &mut replay_prefixed, "test"),
+            Err(Error::Unauthorized)
+        ));
+
+        let stored_hex = hex::encode(stored_hash);
+        assert_eq!(stored_hex.len(), secret.len());
+        let mut replay_hex = SecretBytes::new(stored_hex.into_bytes());
+        assert!(matches!(
+            hub.verify(&s, &mut replay_hex, "test"),
+            Err(Error::Unauthorized)
+        ));
+
+        let mut replay_raw = SecretBytes::new(stored_hash.to_vec());
+        assert!(matches!(
+            hub.verify(&s, &mut replay_raw, "test"),
+            Err(Error::Unauthorized)
+        ));
+
+        // Positive control: the minted plaintext secret verifies.
+        let mut valid = SecretBytes::new(secret.into_bytes());
+        hub.verify(&s, &mut valid, "test").unwrap();
+    }
+
+    #[test]
+    fn tools_attach_logs_emit_fingerprint_only_never_plaintext_or_verifier_hex() {
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let sink = BufWriter(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || sink.clone())
+            .finish();
+
+        let (secret, verifier_hex) = tracing::subscriber::with_default(subscriber, || {
+            let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+            let s = session("log-check");
+            let minted = hub.mint(&s).unwrap();
+            let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec()).unwrap();
+            let verifier_hex = minted
+                .verifier
+                .strip_prefix("sha256:")
+                .expect("sha256 prefix")
+                .to_owned();
+
+            let mut wrong = secret.as_bytes().to_vec();
+            wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+            let mut presented_wrong = SecretBytes::new(wrong);
+            assert!(hub.verify(&s, &mut presented_wrong, "127.0.0.1").is_err());
+
+            let mut presented_ok = SecretBytes::new(secret.as_bytes().to_vec());
+            hub.verify(&s, &mut presented_ok, "127.0.0.1").unwrap();
+            assert!(hub.revoke(&s, close_code::TOOLS_REVOKED));
+            (secret, verifier_hex)
+        });
+
+        let logs = String::from_utf8(buf.lock().clone()).unwrap();
+        assert!(
+            logs.contains("ToolsGrantMinted"),
+            "missing mint audit: {logs}"
+        );
+        assert!(
+            logs.contains("ToolsAuthFailure"),
+            "missing auth failure audit: {logs}"
+        );
+        assert!(
+            logs.contains("ToolsGrantRevoked"),
+            "missing revoke audit: {logs}"
+        );
+        assert!(
+            logs.contains("credential_fingerprint"),
+            "missing fingerprint in audit logs: {logs}"
+        );
+        assert!(
+            !logs.contains(&secret),
+            "plaintext secret leaked into logs: {logs}"
+        );
+        assert!(
+            !logs.contains(&verifier_hex),
+            "raw verifier digest leaked into logs: {logs}"
+        );
+    }
 }
