@@ -107,8 +107,8 @@ ENV HOME=/workspace \
     PTY_LISTEN=127.0.0.1:8090 \
     PTY_COMMAND=/usr/bin/bash \
     PTY_MAX_SESSIONS=3 \
-    PTY_ABSOLUTE_TTL=12h \
-    PTY_IDLE_TTL=8h \
+    PTY_ABSOLUTE_TTL=366d \
+    PTY_IDLE_TTL=365d \
     PTY_TOKEN_TTL=12h \
     PTY_SCROLLBACK_KIB=1024 \
     PTY_FILTER_TERMINAL_RESPONSES=true \
@@ -121,7 +121,7 @@ ENV HOME=/workspace \
     # through GET /tools/attach/{session}; the CLI then finds them at the URL in
     # OPENAB_TOOLS_MCP_URL. Off means: no listener, and /tools/attach refuses.
     PTY_TOOLS_LISTEN="" \
-    PTY_TOOLS_ATTACH_TTL=24h \
-    PTY_TOOLS_ATTACH_TTL_CEILING=24h
+    PTY_TOOLS_ATTACH_TTL=365d \
+    PTY_TOOLS_ATTACH_TTL_CEILING=365d
 
 ENTRYPOINT ["/usr/local/bin/openab-pty-entrypoint"]

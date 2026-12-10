@@ -1059,6 +1059,47 @@ mod tests {
             .is_err());
     }
 
+    fn verify_grant_at(
+        hub: &ToolsHub,
+        session: &SessionName,
+        presented: &[u8],
+        at: Instant,
+    ) -> bool {
+        let presented_hash = sha256(presented);
+        hub.grants.lock().get(session).is_some_and(|grant| {
+            grant.expires_at > at && bool::from(presented_hash.ct_eq(&grant.hash))
+        })
+    }
+
+    #[test]
+    fn multi_day_grants_remain_valid_past_24h_until_full_term() {
+        let max = Duration::from_secs(365 * 86400);
+        let hub = ToolsHub::new(max, AuditLogger);
+        let now = Instant::now();
+        let past_24h = now + Duration::from_secs(86400 + 1);
+
+        for (name, ttl) in [
+            ("seven-day", Duration::from_secs(7 * 86400)),
+            ("full-year", max),
+        ] {
+            let s = session(name);
+            let minted = hub.mint_with_ttl_at(&s, ttl, now, None).unwrap();
+            let secret = minted.plaintext.as_bytes();
+
+            assert!(
+                verify_grant_at(&hub, &s, secret, past_24h),
+                "{name} grant must survive past the old 24h cap"
+            );
+            assert!(verify_grant_at(
+                &hub,
+                &s,
+                secret,
+                now + ttl - Duration::from_secs(1)
+            ));
+            assert!(!verify_grant_at(&hub, &s, secret, now + ttl));
+        }
+    }
+
     #[test]
     fn a_secret_for_session_a_does_not_open_session_b() {
         let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);

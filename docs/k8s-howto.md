@@ -156,10 +156,10 @@ wire contract: §9 of [`../runtime/CLIENT-CONTRACT.md`](../runtime/CLIENT-CONTRA
 
 ```bash
 # Mint a four-hour attach secret for session "laptop" (admin credential required).
-# Omit the body for the backwards-compatible one-hour default. The image allows
-# up to 24h (`PTY_TOOLS_ATTACH_TTL` is the operator ceiling). Longer leases need
-# the operator to raise `PTY_TOOLS_ATTACH_TTL_CEILING` (up to 365d, default 24h),
-# `PTY_TOOLS_ATTACH_TTL` and `PTY_ABSOLUTE_TTL` together.
+# Omit the body for the backwards-compatible one-hour default. The shipped
+# manifest sets PTY_TOOLS_ATTACH_TTL_CEILING=365d, PTY_TOOLS_ATTACH_TTL=365d,
+# PTY_ABSOLUTE_TTL=366d, and PTY_IDLE_TTL=365d to match openab-computer's
+# configurable lease maximum (the Mac daemon enforces its own --max-lease).
 curl -s -X POST -H "Authorization: Bearer $CRED" \
   -H "Content-Type: application/json" -d '{"ttl_secs":14400}' \
   http://<pod-tailnet-ip>:8090/admin/sessions/laptop/tools-attach
