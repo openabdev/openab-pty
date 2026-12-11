@@ -147,7 +147,7 @@ Optional request fields: `rows`, `cols`, and `colorterm`.
 - **`colorterm` (optional string):** declares 24-bit color capability (`"truecolor"` or `"24bit"`) to inject `COLORTERM` into the child shell environment.
   - Allowed values: `"truecolor"` or `"24bit"`. Any other string returns HTTP `400` with `{"error":"colorterm must be \"truecolor\" or \"24bit\""}`.
   - Non-string JSON values (for example numbers or booleans) are rejected by the JSON request extractor with HTTP `422`.
-  - Validation order: JSON extraction (`422`) → auth/drain gate → `name` (`400`) → `rows`/`cols` size (`400`) → `colorterm` (`400`) → session creation (`409` on duplicate name, or session capacity limit).
+  - Validation order: JSON extraction (`422`) → auth/drain gate → `name` (`400`) → `rows`/`cols` size (`500` with `{"error":"internal error"}`) → `colorterm` (`400`) → session creation (`409` on duplicate name, or session capacity limit).
   - Omitting `"colorterm"` or passing explicit JSON `null` injects nothing and preserves prior behavior (including any operator `PTY_FORWARD_COLORTERM` forward). When present, the API-declared value overrides `PTY_FORWARD_COLORTERM` without duplicates.
   - Fixed at create time and inherited across `POST /admin/sessions/{name}/restart` (both live and tombstoned restarts); cannot be changed on `/renew` or after creation.
   - Clients must declare `"truecolor"` or `"24bit"` only when their terminal renderer supports 24-bit RGB SGR.
