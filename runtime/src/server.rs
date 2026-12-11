@@ -1006,6 +1006,7 @@ struct CreateRequest {
     name: String,
     rows: Option<u16>,
     cols: Option<u16>,
+    colorterm: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1304,7 +1305,16 @@ async fn admin_create(
         Ok(size) => size,
         Err(error) => return error_response(&error),
     };
-    match state.manager.create(name, size) {
+    let colorterm = match request.colorterm.as_deref() {
+        Some(raw) => match crate::session::ColorTerm::parse(raw) {
+            Ok(parsed) => Some(parsed),
+            Err(message) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+            }
+        },
+        None => None,
+    };
+    match state.manager.create_with_colorterm(name, size, colorterm) {
         Ok(credential) => credential_response(credential),
         Err(error) => error_response(&error),
     }
