@@ -1069,3 +1069,122 @@ async fn admin_session_tokens_expire_after_bounded_ttl() {
     assert!(active["sessions"].as_array().unwrap().is_empty());
     h.shutdown().await;
 }
+
+#[tokio::test]
+#[ignore = "binds a socket and spawns a PTY child"]
+async fn create_with_colorterm_propagates_to_shell_persists_across_restart_and_validates() {
+    use futures_util::SinkExt;
+
+    let h = Harness::start(Duration::from_secs(60)).await;
+
+    // 1. Invalid `colorterm` values are rejected with 400 Bad Request.
+    for bad in ["256color", "TRUECOLOR", "", "truecolor\\nX=1"] {
+        let (status, body) = h
+            .admin(
+                "POST",
+                "/admin/sessions",
+                Some(&format!(
+                    r#"{{"name":"bad-ct","rows":24,"cols":80,"colorterm":"{bad}"}}"#
+                )),
+            )
+            .await;
+        assert_eq!(status, 400, "invalid colorterm={bad:?} returned {body}");
+    }
+
+    // 2. Omitted `colorterm` leaves COLORTERM unset in the child shell.
+    let plain_tok = h.create("ct-plain").await;
+    let mut plain_ws = attach_with_header(h.addr, "ct-plain", &plain_tok)
+        .await
+        .connected();
+    assert_eq!(
+        next_control(&mut plain_ws).await["type"],
+        serde_json::json!("attach-notice")
+    );
+    plain_ws
+        .send(tungstenite::Message::Binary(
+            b"printf 'PLAIN=[%s]\\n' \"${COLORTERM:-UNSET}\"\n"
+                .to_vec()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    expect_output_containing(&mut plain_ws, "PLAIN=[UNSET]").await;
+
+    // 3. `colorterm: "24bit"` sets COLORTERM=24bit in the child shell.
+    let (status, created_24) = h
+        .admin(
+            "POST",
+            "/admin/sessions",
+            Some(r#"{"name":"ct-24bit","rows":24,"cols":80,"colorterm":"24bit"}"#),
+        )
+        .await;
+    assert_eq!(status, 200, "create 24bit failed: {created_24}");
+    let tok_24 = created_24["token"].as_str().unwrap().to_owned();
+    let mut ws_24 = attach_with_header(h.addr, "ct-24bit", &tok_24)
+        .await
+        .connected();
+    assert_eq!(
+        next_control(&mut ws_24).await["type"],
+        serde_json::json!("attach-notice")
+    );
+    ws_24
+        .send(tungstenite::Message::Binary(
+            b"printf 'CT24=[%s]\\n' \"${COLORTERM:-UNSET}\"\n"
+                .to_vec()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    expect_output_containing(&mut ws_24, "CT24=[24bit]").await;
+
+    // 4. `colorterm: "truecolor"` sets COLORTERM=truecolor and preserves it across restart.
+    let (status, created_tc) = h
+        .admin(
+            "POST",
+            "/admin/sessions",
+            Some(r#"{"name":"ct-truecolor","rows":24,"cols":80,"colorterm":"truecolor"}"#),
+        )
+        .await;
+    assert_eq!(status, 200, "create truecolor failed: {created_tc}");
+    let tok_tc = created_tc["token"].as_str().unwrap().to_owned();
+    let mut ws_tc = attach_with_header(h.addr, "ct-truecolor", &tok_tc)
+        .await
+        .connected();
+    assert_eq!(
+        next_control(&mut ws_tc).await["type"],
+        serde_json::json!("attach-notice")
+    );
+    ws_tc
+        .send(tungstenite::Message::Binary(
+            b"printf 'CTTC1=[%s]\\n' \"${COLORTERM:-UNSET}\"\n"
+                .to_vec()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    expect_output_containing(&mut ws_tc, "CTTC1=[truecolor]").await;
+
+    let (status, restarted) = h
+        .admin("POST", "/admin/sessions/ct-truecolor/restart", None)
+        .await;
+    assert_eq!(status, 200, "restart failed: {restarted}");
+    let tok_tc2 = restarted["token"].as_str().unwrap().to_owned();
+    let mut ws_tc2 = attach_with_header(h.addr, "ct-truecolor", &tok_tc2)
+        .await
+        .connected();
+    assert_eq!(
+        next_control(&mut ws_tc2).await["type"],
+        serde_json::json!("attach-notice")
+    );
+    ws_tc2
+        .send(tungstenite::Message::Binary(
+            b"printf 'CTTC2=[%s]\\n' \"${COLORTERM:-UNSET}\"\n"
+                .to_vec()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    expect_output_containing(&mut ws_tc2, "CTTC2=[truecolor]").await;
+
+    h.shutdown().await;
+}

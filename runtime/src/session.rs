@@ -82,6 +82,30 @@ pub const ENV_ALLOWLIST_PREFIXES: &[&str] = &["LC_"];
 pub const ENV_FORWARD_PREFIX: &str = "PTY_FORWARD_";
 
 const DEFAULT_TERM: &str = "xterm-256color";
+
+/// Validated truecolor environment advertisement passed by a client at session creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorTerm {
+    Truecolor,
+    Bit24,
+}
+
+impl ColorTerm {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "truecolor" => Ok(Self::Truecolor),
+            "24bit" => Ok(Self::Bit24),
+            _ => Err("colorterm must be \"truecolor\" or \"24bit\"".to_string()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Truecolor => "truecolor",
+            Self::Bit24 => "24bit",
+        }
+    }
+}
 /// Read chunk from the PTY master.
 const READ_CHUNK: usize = 16 * 1024;
 /// Number of input chunks that may sit between the socket and the PTY master
@@ -238,6 +262,24 @@ where
     source
         .into_iter()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+}
+
+/// Build the child's environment from an allowlist, optionally injecting `COLORTERM`.
+pub fn child_env_with_colorterm<I>(
+    source: I,
+    home: &str,
+    size_term: Option<&str>,
+    colorterm: Option<ColorTerm>,
+) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut env = child_env(source, home, size_term);
+    env.retain(|(key, _)| key != "COLORTERM");
+    if let Some(ct) = colorterm {
+        env.push(("COLORTERM".to_string(), ct.as_str().to_string()));
+    }
+    env
 }
 
 /// Build the child's environment from an allowlist.
@@ -693,6 +735,7 @@ pub struct Session {
     name: SessionName,
     state: Mutex<SessionState>,
     io: Arc<SessionIo>,
+    colorterm: Option<ColorTerm>,
     input: tokio::sync::mpsc::Sender<InputChunk>,
     control: Arc<dyn PtyControl>,
     /// Never locked while the state lock is held: teardown must not be able to
@@ -964,6 +1007,7 @@ pub struct TeardownReport {
 struct Tombstone {
     generation: Generation,
     class: TerminationClass,
+    colorterm: Option<ColorTerm>,
 }
 
 struct ManagerState {
@@ -1129,7 +1173,17 @@ impl SessionManager {
         name: SessionName,
         size: WindowSize,
     ) -> Result<SessionCredential, Error> {
-        self.spawn_session(name, size, Generation(1))
+        self.create_with_colorterm(name, size, None)
+    }
+
+    /// Create a session, preserving the caller's optional `COLORTERM` advertisement on its spec.
+    pub fn create_with_colorterm(
+        self: &Arc<Self>,
+        name: SessionName,
+        size: WindowSize,
+        colorterm: Option<ColorTerm>,
+    ) -> Result<SessionCredential, Error> {
+        self.spawn_session(name, size, Generation(1), colorterm)
     }
 
     /// Restart-in-place: same name, fresh process, new generation, empty
@@ -1139,9 +1193,10 @@ impl SessionManager {
         name: &SessionName,
     ) -> Result<SessionCredential, Error> {
         let existing = self.get(name);
-        let next_generation = match existing {
+        let (next_generation, colorterm) = match existing {
             Some(session) => {
                 let generation = session.generation();
+                let colorterm = session.colorterm;
                 if session.is_alive() {
                     self.teardown(
                         &session,
@@ -1151,18 +1206,18 @@ impl SessionManager {
                     .await;
                 }
                 self.forget(name);
-                Generation(generation.0 + 1)
+                (Generation(generation.0 + 1), colorterm)
             }
             None => {
                 let tombstone = self.take_tombstone(name);
                 match tombstone {
-                    Some(dead) => Generation(dead.generation.0 + 1),
+                    Some(dead) => (Generation(dead.generation.0 + 1), dead.colorterm),
                     None => return Err(Error::NotFound(name.clone())),
                 }
             }
         };
         let size = WindowSize::default();
-        let credential = self.spawn_session(name.clone(), size, next_generation)?;
+        let credential = self.spawn_session(name.clone(), size, next_generation, colorterm)?;
         self.audit.record(
             AuditEvent::new(AuditKind::SessionRestart)
                 .session(name, credential.generation)
@@ -1206,11 +1261,12 @@ impl SessionManager {
         name: SessionName,
         size: WindowSize,
         generation: Generation,
+        colorterm: Option<ColorTerm>,
     ) -> Result<SessionCredential, Error> {
         // Held for the whole spawn: the claim is what makes the name and the
         // capacity slot exclusive across the PTY spawn, not just across the check.
         let _claim = self.claim_name(&name)?;
-        self.spawn_claimed(name, size, generation)
+        self.spawn_claimed(name, size, generation, colorterm)
     }
 
     fn spawn_claimed(
@@ -1218,12 +1274,14 @@ impl SessionManager {
         name: SessionName,
         size: WindowSize,
         generation: Generation,
+        colorterm: Option<ColorTerm>,
     ) -> Result<SessionCredential, Error> {
         let mut containment = self.kill.open_session(&name, generation)?;
-        let mut env = child_env(
+        let mut env = child_env_with_colorterm(
             utf8_env(),
             &self.workspace().to_string_lossy(),
             Some(DEFAULT_TERM),
+            colorterm,
         );
         // The per-session loopback key is issued here, at spawn, so the URL in the
         // child's environment is the only place it ever exists in plaintext. A
@@ -1291,6 +1349,7 @@ impl SessionManager {
                 takeovers: TakeoverLimiter::new(generation, Instant::now()),
             }),
             io: io.clone(),
+            colorterm,
             input: input_tx,
             control: spawned.control.clone(),
             kill: tokio::sync::Mutex::new(containment),
@@ -1631,7 +1690,12 @@ impl SessionManager {
             )
             .await;
         self.forget(name);
-        self.remember_dead(name, session.generation(), TerminationClass::AdminKill);
+        self.remember_dead(
+            name,
+            session.generation(),
+            TerminationClass::AdminKill,
+            session.colorterm,
+        );
         Ok(report)
     }
 
@@ -1769,6 +1833,7 @@ impl SessionManager {
             &name,
             Generation(report.generation),
             TerminationClass::SelfExit,
+            session.colorterm,
         );
     }
 
@@ -1776,11 +1841,22 @@ impl SessionManager {
         self.state.lock().sessions.remove(name);
     }
 
-    fn remember_dead(&self, name: &SessionName, generation: Generation, class: TerminationClass) {
+    fn remember_dead(
+        &self,
+        name: &SessionName,
+        generation: Generation,
+        class: TerminationClass,
+        colorterm: Option<ColorTerm>,
+    ) {
         let mut state = self.state.lock();
-        state
-            .tombstones
-            .push_back((name.clone(), Tombstone { generation, class }));
+        state.tombstones.push_back((
+            name.clone(),
+            Tombstone {
+                generation,
+                class,
+                colorterm,
+            },
+        ));
         while state.tombstones.len() > MAX_TOMBSTONES {
             state.tombstones.pop_front();
         }
@@ -1882,7 +1958,12 @@ impl SessionManager {
                     )
                     .await;
                     self.forget(&name);
-                    self.remember_dead(&name, session.generation(), TerminationClass::TtlExpired);
+                    self.remember_dead(
+                        &name,
+                        session.generation(),
+                        TerminationClass::TtlExpired,
+                        session.colorterm,
+                    );
                     Metrics::bump(&self.metrics.ttl_expired);
                     actions.push(TtlAction::Expired {
                         session: name,
@@ -2399,6 +2480,92 @@ mod tests {
         );
         assert!(env.contains(&("TERM".to_string(), DEFAULT_TERM.to_string())));
         assert!(env.contains(&("HOME".to_string(), "/workspace".to_string())));
+    }
+
+    #[test]
+    fn colorterm_validation_accepts_only_truecolor_and_24bit() {
+        assert_eq!(ColorTerm::parse("truecolor"), Ok(ColorTerm::Truecolor));
+        assert_eq!(ColorTerm::parse("24bit"), Ok(ColorTerm::Bit24));
+        for bad in [
+            "",
+            "256color",
+            "TRUECOLOR",
+            " truecolor",
+            "truecolor\nFOO=bar",
+        ] {
+            assert!(ColorTerm::parse(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn child_env_with_colorterm_injects_only_when_specified() {
+        let base_source = [
+            ("PATH".to_string(), "/bin".to_string()),
+            ("COLORTERM".to_string(), "inherited-should-drop".to_string()),
+        ];
+        let without = child_env_with_colorterm(base_source.clone(), "/workspace", None, None);
+        assert_eq!(without, child_env(base_source.clone(), "/workspace", None));
+        assert!(without.iter().all(|(k, _)| k != "COLORTERM"));
+
+        let tc = child_env_with_colorterm(
+            base_source.clone(),
+            "/workspace",
+            None,
+            Some(ColorTerm::Truecolor),
+        );
+        assert!(tc.contains(&("COLORTERM".to_string(), "truecolor".to_string())));
+
+        let bit24 =
+            child_env_with_colorterm(base_source, "/workspace", None, Some(ColorTerm::Bit24));
+        assert!(bit24.contains(&("COLORTERM".to_string(), "24bit".to_string())));
+    }
+
+    #[tokio::test]
+    async fn create_with_colorterm_persists_across_live_and_tombstoned_restarts() {
+        let spawner = FakeSpawner::new();
+        let manager = manager_with(spawner.clone(), "", SessionPolicy::default());
+
+        // Session with ColorTerm::Truecolor keeps it across live restart and post-kill tombstone restart.
+        manager
+            .create_with_colorterm(
+                name("tc"),
+                WindowSize::default(),
+                Some(ColorTerm::Truecolor),
+            )
+            .unwrap();
+        assert!(spawner
+            .last_env
+            .lock()
+            .contains(&("COLORTERM".to_string(), "truecolor".to_string())));
+
+        manager.restart_in_place(&name("tc")).await.unwrap();
+        assert!(spawner
+            .last_env
+            .lock()
+            .contains(&("COLORTERM".to_string(), "truecolor".to_string())));
+
+        manager.kill(&name("tc")).await.unwrap();
+        manager.restart_in_place(&name("tc")).await.unwrap();
+        assert!(spawner
+            .last_env
+            .lock()
+            .contains(&("COLORTERM".to_string(), "truecolor".to_string())));
+
+        // Omitted ColorTerm stays unset before and after restart.
+        manager
+            .create(name("plain"), WindowSize::default())
+            .unwrap();
+        assert!(spawner
+            .last_env
+            .lock()
+            .iter()
+            .all(|(k, _)| k != "COLORTERM"));
+        manager.restart_in_place(&name("plain")).await.unwrap();
+        assert!(spawner
+            .last_env
+            .lock()
+            .iter()
+            .all(|(k, _)| k != "COLORTERM"));
     }
 
     // ---- admission ------------------------------------------------------
