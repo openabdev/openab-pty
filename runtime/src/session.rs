@@ -264,7 +264,12 @@ where
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
 }
 
-/// Build the child's environment from an allowlist, optionally injecting `COLORTERM`.
+/// Build the child's environment from an allowlist, optionally overriding `COLORTERM`.
+///
+/// When `colorterm` is `Some`, it takes precedence and replaces any existing `COLORTERM` entry
+/// (including an operator `PTY_FORWARD_COLORTERM` forward) without duplicates. When `None`, the
+/// output of [`child_env`] is returned untouched so operator `PTY_FORWARD_COLORTERM` forwards are
+/// preserved while raw unforwarded `COLORTERM` remains stripped by the allowlist.
 pub fn child_env_with_colorterm<I>(
     source: I,
     home: &str,
@@ -275,8 +280,8 @@ where
     I: IntoIterator<Item = (String, String)>,
 {
     let mut env = child_env(source, home, size_term);
-    env.retain(|(key, _)| key != "COLORTERM");
     if let Some(ct) = colorterm {
+        env.retain(|(key, _)| key != "COLORTERM");
         env.push(("COLORTERM".to_string(), ct.as_str().to_string()));
     }
     env
@@ -2518,6 +2523,50 @@ mod tests {
         let bit24 =
             child_env_with_colorterm(base_source, "/workspace", None, Some(ColorTerm::Bit24));
         assert!(bit24.contains(&("COLORTERM".to_string(), "24bit".to_string())));
+    }
+
+    #[test]
+    fn child_env_with_colorterm_none_preserves_operator_forward() {
+        let source = [
+            ("PATH".to_string(), "/bin".to_string()),
+            ("PTY_FORWARD_COLORTERM".to_string(), "24bit".to_string()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+        ];
+        let env = child_env_with_colorterm(source, "/workspace", None, None);
+        let matches: Vec<&str> = env
+            .iter()
+            .filter(|(k, _)| k == "COLORTERM")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(matches, vec!["24bit"]);
+    }
+
+    #[test]
+    fn child_env_with_colorterm_some_overrides_operator_forward_without_duplicates() {
+        let source = [
+            ("PATH".to_string(), "/bin".to_string()),
+            ("PTY_FORWARD_COLORTERM".to_string(), "24bit".to_string()),
+        ];
+        let env = child_env_with_colorterm(source, "/workspace", None, Some(ColorTerm::Truecolor));
+        let matches: Vec<&str> = env
+            .iter()
+            .filter(|(k, _)| k == "COLORTERM")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(matches, vec!["truecolor"]);
+    }
+
+    #[test]
+    fn child_env_with_colorterm_none_matches_child_env_without_forward() {
+        let source = [
+            ("PATH".to_string(), "/bin".to_string()),
+            ("LANG".to_string(), "C.UTF-8".to_string()),
+            ("COLORTERM".to_string(), "inherited-should-drop".to_string()),
+        ];
+        assert_eq!(
+            child_env_with_colorterm(source.clone(), "/workspace", Some("xterm-256color"), None),
+            child_env(source, "/workspace", Some("xterm-256color"))
+        );
     }
 
     #[tokio::test]
