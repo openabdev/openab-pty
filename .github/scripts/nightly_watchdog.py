@@ -122,7 +122,7 @@ def evaluate(
             resolved = False
             if alert is None:
                 alert = AlertPayload(
-                    reason=f"nightly-antigravity GHCR canary tag stale ({age_hours:.1f}h > {STALE_HOURS:.0f}h)",
+                    reason=f"nightly-antigravity GHCR canary tag stale (>{STALE_HOURS:.0f}h)",
                     run_url=latest.get("html_url", "n/a") if latest else "n/a",
                     failed_jobs=[],
                     classification="stale >24h",

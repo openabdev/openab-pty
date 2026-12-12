@@ -123,6 +123,53 @@ class WatchdogTests(unittest.TestCase):
         res = nw.evaluate(now=NOW, runs=runs, jobs_by_run={}, ghcr_created=FRESH)
         self.assertFalse(res["dispatch_missing"])
 
+    def test_stale_only_alert_deduped_across_growing_ages_f5(self) -> None:
+        class FakeGH:
+            def __init__(self) -> None:
+                self.repo = "openabdev/openab-pty"
+                self.issues: list[dict] = []
+                self.comments: list[tuple[int, str]] = []
+
+            def request(self, method: str, path: str, body: dict | None = None):
+                if method == "GET" and "/issues?" in path:
+                    return [i for i in self.issues if i["state"] == "open"]
+                if method == "POST" and path.endswith("/issues"):
+                    num = len(self.issues) + 1
+                    self.issues.append({
+                        "number": num,
+                        "state": "open",
+                        "title": body["title"],
+                        "body": body["body"],
+                        "labels": body.get("labels", []),
+                    })
+                    return {"number": num}
+                if method == "PATCH" and "/issues/" in path:
+                    num = int(path.rsplit("/", 1)[-1])
+                    for i in self.issues:
+                        if i["number"] == num:
+                            i.update(body or {})
+                    return {}
+                if method == "POST" and path.endswith("/comments"):
+                    num = int(path.rsplit("/", 2)[-2])
+                    self.comments.append((num, body["body"]))
+                    return {}
+                raise AssertionError(f"unexpected {method} {path}")
+
+        gh = FakeGH()
+        discord_posts: list[str] = []
+        frozen = NOW - dt.timedelta(hours=26)
+        runs = [{"id": 104, "event": "schedule", "status": "completed", "conclusion": "success", "run_attempt": 1, "created_at": "2026-12-11T06:23:00Z", "html_url": "https://example/104"}]
+
+        for offset_h in (0, 6, 12):  # ages 26h, 32h, 38h over the same frozen ghcr_created
+            tick_now = NOW + dt.timedelta(hours=offset_h)
+            res = nw.evaluate(now=tick_now, runs=runs, jobs_by_run={}, ghcr_created=frozen)
+            self.assertIsNotNone(res["alert"])
+            nw.apply_decision(gh, gh.repo, "https://discord.invalid/hook", res, notify=lambda _u, m: discord_posts.append(m))
+
+        self.assertEqual(len(gh.issues), 1)
+        self.assertEqual(len(gh.comments), 2)
+        self.assertEqual(len(discord_posts), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
