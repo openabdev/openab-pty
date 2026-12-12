@@ -29,6 +29,9 @@ class AlertPayload:
     retries_attempted: int
     impact: str
 
+    def alert_key(self) -> str:
+        return f"{self.reason} | {self.run_url}"
+
     def format_markdown(self) -> str:
         jobs_str = ", ".join(self.failed_jobs) if self.failed_jobs else "none (missing run / stale tags)"
         return (
@@ -38,6 +41,7 @@ class AlertPayload:
             f"- **Classification:** `{self.classification}`\n"
             f"- **Automatic retries attempted:** `{self.retries_attempted}` (budget `{MAX_AUTO_RETRIES}`)\n"
             f"- **Impact:** {self.impact}\n"
+            f"<!-- alert-key: {self.alert_key()} -->\n"
         )
 
 
@@ -70,12 +74,13 @@ def evaluate(
     """Pure decision engine returning actions: dispatch_missing, rerun_id, alert (AlertPayload|None), resolved."""
     non_pr_runs = [r for r in runs if r.get("event") in ("schedule", "workflow_dispatch")]
     today_str = now.date().isoformat()
-    has_today_schedule = any(
-        r.get("event") == "schedule" and r.get("created_at", "").startswith(today_str)
+    # Both scheduled runs and same-day workflow_dispatch backfills satisfy today's run (F2).
+    has_today_run = any(
+        r.get("created_at", "").startswith(today_str)
         for r in non_pr_runs
     )
     past_buffer = (now.hour, now.minute) >= CRON_BUFFER_MINUTES
-    dispatch_missing = past_buffer and not has_today_schedule
+    dispatch_missing = past_buffer and not has_today_run
 
     rerun_id: int | None = None
     alert: AlertPayload | None = None
@@ -109,34 +114,35 @@ def evaluate(
                     impact="nightly-* tags did not publish; fleet may remain on an older nightly build.",
                 )
 
-    # Symptom-level backstop: alert if GHCR nightly-antigravity is >24h old regardless of workflow state.
+    # Symptom-level backstop (F3): nightly-antigravity is the shared canary for the nightly-*
+    # variant matrix (all variants publish from the same nightly-images.yml matrix run).
     if ghcr_created is not None:
         age_hours = (now - ghcr_created).total_seconds() / 3600.0
         if age_hours > STALE_HOURS:
             resolved = False
             if alert is None:
                 alert = AlertPayload(
-                    reason=f"nightly-* GHCR tags stale ({age_hours:.1f}h > {STALE_HOURS:.0f}h)",
+                    reason=f"nightly-antigravity GHCR canary tag stale ({age_hours:.1f}h > {STALE_HOURS:.0f}h)",
                     run_url=latest.get("html_url", "n/a") if latest else "n/a",
                     failed_jobs=[],
                     classification="stale >24h",
                     retries_attempted=max(0, int(latest.get("run_attempt") or 1) - 1) if latest else 0,
-                    impact=f"nightly-* tags frozen for {age_hours:.1f}h (last built {ghcr_created.isoformat()}); fleet is on a stale build.",
+                    impact=f"nightly-antigravity canary tag frozen for {age_hours:.1f}h (last built {ghcr_created.isoformat()}); fleet may be on a stale build.",
                 )
             else:
                 alert.impact = (
-                    f"nightly-* tags frozen for {age_hours:.1f}h (last built {ghcr_created.isoformat()}); "
-                    f"fleet is on a stale build."
+                    f"nightly-antigravity canary tag frozen for {age_hours:.1f}h (last built {ghcr_created.isoformat()}); "
+                    f"fleet may be on a stale build."
                 )
     elif ghcr_error and alert is None:
         resolved = False
         alert = AlertPayload(
-            reason="unable to verify GHCR nightly-* tag freshness",
+            reason="unable to verify GHCR nightly-antigravity canary tag freshness",
             run_url=latest.get("html_url", "n/a") if latest else "n/a",
             failed_jobs=[],
             classification="ghcr probe error",
             retries_attempted=0,
-            impact=f"GHCR probe failed ({ghcr_error}); tag freshness unknown.",
+            impact=f"GHCR canary probe failed ({ghcr_error}); tag freshness unknown.",
         )
 
     return {
@@ -215,32 +221,63 @@ def post_discord(webhook_url: str, markdown: str) -> None:
         pass
 
 
-def upsert_tracking_issue(gh: GitHubClient, alert: AlertPayload) -> None:
+def upsert_tracking_issue(gh: GitHubClient, alert: AlertPayload) -> bool:
+    """Create or update the single open tracking issue; return True only on new incident or run/reason change."""
     body = alert.format_markdown()
-    issues = gh.request("GET", f"/repos/{gh.repo}/issues?state=open&per_page=30")
+    marker = f"<!-- alert-key: {alert.alert_key()} -->"
+    label_q = urllib.parse.quote(WATCHDOG_LABEL)
+    issues = gh.request("GET", f"/repos/{gh.repo}/issues?state=open&labels={label_q}&per_page=100")
     existing = next((i for i in issues if i.get("title", "").startswith(ISSUE_TITLE_PREFIX)), None)
     if existing:
         num = existing["number"]
+        existing_body = existing.get("body") or ""
+        changed = marker not in existing_body
+        if changed:
+            gh.request(
+                "PATCH",
+                f"/repos/{gh.repo}/issues/{num}",
+                {"title": f"{ISSUE_TITLE_PREFIX} {alert.reason}", "body": body},
+            )
         gh.request("POST", f"/repos/{gh.repo}/issues/{num}/comments", {"body": body})
-    else:
-        gh.request(
-            "POST",
-            f"/repos/{gh.repo}/issues",
-            {"title": f"{ISSUE_TITLE_PREFIX} {alert.reason}", "body": body},
-        )
+        return changed
+    gh.request(
+        "POST",
+        f"/repos/{gh.repo}/issues",
+        {"title": f"{ISSUE_TITLE_PREFIX} {alert.reason}", "body": body, "labels": [WATCHDOG_LABEL]},
+    )
+    return True
 
 
 def close_tracking_issue_if_open(gh: GitHubClient) -> None:
-    issues = gh.request("GET", f"/repos/{gh.repo}/issues?state=open&per_page=30")
+    label_q = urllib.parse.quote(WATCHDOG_LABEL)
+    issues = gh.request("GET", f"/repos/{gh.repo}/issues?state=open&labels={label_q}&per_page=100")
     existing = next((i for i in issues if i.get("title", "").startswith(ISSUE_TITLE_PREFIX)), None)
     if existing:
         num = existing["number"]
         gh.request(
             "POST",
             f"/repos/{gh.repo}/issues/{num}/comments",
-            {"body": "Resolved: latest nightly run succeeded and GHCR tags are fresh (<24h)."},
+            {"body": "Resolved: latest nightly run succeeded and GHCR canary tag is fresh (<24h)."},
         )
         gh.request("PATCH", f"/repos/{gh.repo}/issues/{num}", {"state": "closed"})
+
+
+def apply_decision(
+    gh: GitHubClient,
+    repo: str,
+    webhook: str,
+    res: dict[str, Any],
+    notify: Callable[[str, str], None] = post_discord,
+) -> None:
+    if res["dispatch_missing"]:
+        gh.request("POST", f"/repos/{repo}/actions/workflows/nightly-images.yml/dispatches", {"ref": "main"})
+    if res["rerun_id"] is not None:
+        gh.request("POST", f"/repos/{repo}/actions/runs/{res['rerun_id']}/rerun-failed-jobs")
+    if res["alert"] is not None:
+        if upsert_tracking_issue(gh, res["alert"]):
+            notify(webhook, res["alert"].format_markdown())
+    elif res["resolved"]:
+        close_tracking_issue_if_open(gh)
 
 
 def main() -> int:
@@ -272,16 +309,7 @@ def main() -> int:
         ghcr_error=ghcr_error,
     )
     print(f"watchdog decision: dispatch_missing={res['dispatch_missing']} rerun_id={res['rerun_id']} alert={res['alert'] is not None} resolved={res['resolved']}")
-
-    if res["dispatch_missing"]:
-        gh.request("POST", f"/repos/{repo}/actions/workflows/nightly-images.yml/dispatches", {"ref": "main"})
-    if res["rerun_id"] is not None:
-        gh.request("POST", f"/repos/{repo}/actions/runs/{res['rerun_id']}/rerun-failed-jobs")
-    if res["alert"] is not None:
-        upsert_tracking_issue(gh, res["alert"])
-        post_discord(webhook, res["alert"].format_markdown())
-    elif res["resolved"]:
-        close_tracking_issue_if_open(gh)
+    apply_decision(gh, repo, webhook, res)
     return 0
 
 
