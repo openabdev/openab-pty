@@ -49,6 +49,13 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
+  # Layer 1 (issue #116): a cancelled CI gate (e.g. macos-15 runner infra
+  # cancellation) is retried once in-run; genuine failures are never retried.
+  ci-retry:
+    needs: ci
+    if: ${{ always() && needs.ci.result == 'cancelled' }}
+    uses: ./.github/workflows/ci.yml
+
   # One build per (variant, arch) on that arch's *native* GitHub-hosted runner —
   # ubuntu-24.04 for amd64, ubuntu-24.04-arm for arm64 (free for public repos).
   # Native means no cross toolchain, no QEMU, and — the real win — the smoke
@@ -58,7 +65,8 @@ jobs:
   # assembles the per-arch digests into the moving/immutable tags, so a tag
   # never points at a half-built manifest.
   build:
-    needs: ci
+    needs: [ci, ci-retry]
+    if: ${{ always() && (needs.ci.result == 'success' || needs.ci-retry.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:

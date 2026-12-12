@@ -1,0 +1,34 @@
+name: nightly watchdog
+
+# Layer 2 + Layer 3 watchdog for nightly-images.yml (issue #116):
+#   - Backfills a missing daily scheduled run (after 07:30 UTC)
+#   - Re-runs failed jobs once per tick (up to 2 automatic retries) when the
+#     latest nightly run died solely from cancellation
+#   - Escalates to a single tracking issue + Discord alert when retries are
+#     exhausted, on genuine failure, or when GHCR nightly-* tags are >24h stale
+
+on:
+  schedule:
+    - cron: '15 9,15,21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  issues: write
+
+concurrency:
+  group: nightly-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run nightly watchdog
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCORD_WEBHOOK: ${{ secrets.OAB_REVIEW_ACTION_WEBHOOK }}
+        run: python3 .github/scripts/nightly_watchdog.py
