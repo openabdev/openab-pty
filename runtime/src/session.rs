@@ -1063,6 +1063,8 @@ pub struct SessionManager {
     tools: Mutex<Option<ToolsEndpoint>>,
     #[cfg(test)]
     pre_renew_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pre_attach_lock_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Where a session's coding CLI finds its reverse-attached Mac.
@@ -1112,6 +1114,8 @@ impl SessionManager {
             tools: Mutex::new(None),
             #[cfg(test)]
             pre_renew_lock_hook: Mutex::new(None),
+            #[cfg(test)]
+            pre_attach_lock_hook: Mutex::new(None),
         }))
     }
 
@@ -1507,6 +1511,14 @@ impl SessionManager {
             return Err(Error::SessionDead(name.clone()));
         }
 
+        #[cfg(test)]
+        {
+            let hook = self.pre_attach_lock_hook.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
         let now = Instant::now();
         let evicted: Option<Arc<Outbound>>;
         let conn: ConnGeneration;
@@ -1515,6 +1527,9 @@ impl SessionManager {
         let was_takeover: bool;
         {
             let mut state = session.state.lock();
+            if !state.alive {
+                return Err(Error::SessionDead(name.clone()));
+            }
             if state.generation != generation {
                 return Err(Error::Unauthorized);
             }
@@ -3763,6 +3778,62 @@ mod tests {
         assert!(
             manager.get(&session_name).is_none(),
             "dead session must remain forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_rejects_session_torn_down_between_is_alive_and_state_lock() {
+        let manager = manager_with(FakeSpawner::new(), "", SessionPolicy::default());
+        let session_name = name("race");
+        let created = manager
+            .create(session_name.clone(), WindowSize::default())
+            .unwrap();
+        let session = manager.get(&session_name).unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel::<()>();
+        *manager.pre_attach_lock_hook.lock() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = proceed_rx.recv();
+        }));
+
+        let mgr = Arc::clone(&manager);
+        let attach_name = session_name.clone();
+        let attach_handle = tokio::task::spawn_blocking(move || {
+            mgr.attach_with_replay_tail(
+                &attach_name,
+                created.generation,
+                WindowSize::default(),
+                None,
+                None,
+                None,
+            )
+        });
+
+        // Wait until attach has passed the pre-lock `session.is_alive()` check.
+        entered_rx.await.unwrap();
+
+        // Tear down the session before `attach_with_replay_tail` acquires `session.state.lock()`.
+        manager.kill(&session_name).await.unwrap();
+
+        // Unblock `attach_with_replay_tail` so it enters `session.state.lock()`.
+        proceed_tx.send(()).unwrap();
+
+        let err = match attach_handle.await.unwrap() {
+            Ok(_) => panic!("attach must fail when session was torn down before state lock"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, Error::SessionDead(ref n) if n == &session_name),
+            "expected SessionDead({session_name}), got {err:?}"
+        );
+        assert!(
+            !session.is_attached(),
+            "dead session must not have an installed attachment"
+        );
+        assert!(
+            session.io.subscriber.lock().is_none(),
+            "dead session must not have a subscriber installed"
         );
     }
 }
