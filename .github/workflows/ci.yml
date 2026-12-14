@@ -18,6 +18,15 @@ jobs:
     name: runtime (${{ matrix.os }})
     # Both, because the crate gates Linux-only mechanisms behind cfg and the
     # macOS leg is what proves those gates actually hold.
+    # On same-repo trusted PRs without ci-hosted, macOS runs via
+    # runtime-selfhosted-dispatch.yml on the ephemeral Tart runner instead;
+    # Ubuntu always runs here.
+    if: >-
+      matrix.os != 'macos-15'
+      || github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+      || contains(github.event.pull_request.labels.*.name, 'ci-hosted')
     strategy:
       fail-fast: false
       matrix:

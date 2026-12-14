@@ -1,0 +1,29 @@
+name: Runtime CI fallback watchdog
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+  checks: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: runtime-hosted-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watchdog:
+    name: Evaluate self-hosted Runtime macOS queue & failures
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Evaluate open PRs & dispatch hosted fallback when self-hosted stalls or fails
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: python3 .github/scripts/runtime_watchdog.py watch --repo "$REPO"
