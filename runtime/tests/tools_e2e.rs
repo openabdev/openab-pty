@@ -2810,7 +2810,7 @@ async fn selection_invalidated_on_grant_revoke_and_fails_closed() {
 
 #[tokio::test]
 #[ignore = "binds sockets and spawns a PTY child"]
-async fn two_callers_sharing_session_do_not_collide() {
+async fn bare_vs_prefixed_routing_in_same_session_does_not_collide() {
     let h = Harness::start(Duration::from_secs(60)).await;
     let token = h.create("shared").await;
     let url = h.shell_tools_url("shared", &token).await;
@@ -3074,4 +3074,326 @@ async fn switchable_tools_list_modes_always_prefixed_vs_dynamic_list_changed() {
         assert_eq!(mac_b.await.unwrap(), close_code::TOOLS_REVOKED);
         h.shutdown().await;
     }
+}
+
+#[tokio::test]
+#[ignore = "binds sockets and spawns a PTY child"]
+async fn invalidated_selection_never_falls_back_to_default_slot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Helper: spawn a fake Mac that counts every tools/call it receives.
+    async fn counting_fake_mac(
+        url: String,
+        secret: &str,
+        label: &str,
+        calls: Arc<AtomicUsize>,
+    ) -> Result<tokio::task::JoinHandle<u16>, u16> {
+        let mut socket = ws_connect(&url, ("authorization", format!("Bearer {secret}"))).await?;
+        let label = label.to_owned();
+        Ok(tokio::spawn(async move {
+            loop {
+                let Some(Ok(msg)) = socket.next().await else {
+                    return 1006;
+                };
+                let text = match msg {
+                    tungstenite::Message::Text(t) => t,
+                    tungstenite::Message::Close(Some(f)) => return f.code.into(),
+                    tungstenite::Message::Close(None) => return 1005,
+                    tungstenite::Message::Ping(p) => {
+                        let _ = socket.send(tungstenite::Message::Pong(p)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = req.get("id").cloned() else {
+                    continue;
+                };
+                let result = match req["method"].as_str().unwrap_or_default() {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "fake-mac", "version": label }
+                    }),
+                    "tools/list" => json!({
+                        "tools": [
+                            { "name": "sys_info", "description": "who am I", "inputSchema": { "type": "object" } }
+                        ]
+                    }),
+                    "tools/call" => {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        json!({ "content": [{ "type": "text", "text": format!("fake mac {label}") }], "isError": false })
+                    }
+                    _ => continue,
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                if socket
+                    .send(tungstenite::Message::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return 1006;
+                }
+            }
+        }))
+    }
+
+    // 1. Revoke invalidation + 2. Rotate (re-mint) invalidation.
+    {
+        let h = Harness::start(Duration::from_secs(60)).await;
+        let token = h.create("f1inv").await;
+        let url = h.shell_tools_url("f1inv", &token).await;
+
+        let default_calls = Arc::new(AtomicUsize::new(0));
+        let secret_def = h.mint_tools("f1inv").await;
+        let mac_def = counting_fake_mac(
+            format!("ws://{}/tools/attach/f1inv", h.addr),
+            &secret_def,
+            "def",
+            default_calls.clone(),
+        )
+        .await
+        .expect("default attach");
+
+        let secret_a = h.mint_tools_for("f1inv", "mac-a").await;
+        let mac_a = fake_mac_for(h.addr, "f1inv", "mac-a", &secret_a, "alpha")
+            .await
+            .expect("mac-a attach");
+
+        // Select mac-a.
+        let (_, use_a) = mcp_post(
+            &url,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"use_computer","arguments":{"computer_id":"mac-a"}}}),
+        )
+        .await;
+        assert_eq!(use_a["result"]["isError"], json!(false));
+
+        // (1) Revoke mac-a -> bare-name call must fail closed and default receives 0 calls.
+        let (st, _) = h
+            .admin("DELETE", "/admin/sessions/f1inv/tools-attach/mac-a", None)
+            .await;
+        assert_eq!(st, 204);
+        assert_eq!(mac_a.await.unwrap(), close_code::TOOLS_REVOKED);
+
+        let (_, bare_after_revoke) = mcp_post(
+            &url,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}),
+        )
+        .await;
+        assert_eq!(bare_after_revoke["result"]["isError"], json!(true));
+        assert_eq!(default_calls.load(Ordering::SeqCst), 0);
+
+        // (2) Re-mint & attach mac-a, select it, then rotate/re-mint mac-a ->
+        // epoch changes, selection is invalidated, bare-name call fails closed.
+        let secret_a2 = h.mint_tools_for("f1inv", "mac-a").await;
+        let mac_a2 = fake_mac_for(h.addr, "f1inv", "mac-a", &secret_a2, "alpha2")
+            .await
+            .expect("mac-a reattach");
+        let (_, use_a2) = mcp_post(
+            &url,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"use_computer","arguments":{"computer_id":"mac-a"}}}),
+        )
+        .await;
+        assert_eq!(use_a2["result"]["isError"], json!(false));
+
+        // Rotate grant for mac-a (new epoch).
+        let _secret_a3 = h.mint_tools_for("f1inv", "mac-a").await;
+        let (_, bare_after_rotate) = mcp_post(
+            &url,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}),
+        )
+        .await;
+        assert_eq!(bare_after_rotate["result"]["isError"], json!(true));
+        assert_eq!(default_calls.load(Ordering::SeqCst), 0);
+
+        h.admin(
+            "DELETE",
+            "/admin/sessions/f1inv/tools-attach?all=true",
+            None,
+        )
+        .await;
+        assert_eq!(mac_def.await.unwrap(), close_code::TOOLS_REVOKED);
+        assert_eq!(mac_a2.await.unwrap(), close_code::TOOLS_REVOKED);
+        h.shutdown().await;
+    }
+
+    // 3. Expiry invalidation (with default still attached and valid).
+    {
+        let h = Harness::start(Duration::from_secs(60)).await;
+        let token = h.create("f1exp").await;
+        let url = h.shell_tools_url("f1exp", &token).await;
+
+        let default_calls = Arc::new(AtomicUsize::new(0));
+        let secret_def = h.mint_tools("f1exp").await;
+        let mac_def = counting_fake_mac(
+            format!("ws://{}/tools/attach/f1exp", h.addr),
+            &secret_def,
+            "def",
+            default_calls.clone(),
+        )
+        .await
+        .expect("default attach");
+
+        // Mint mac-a with 1s TTL.
+        let (st, body) = h
+            .admin(
+                "POST",
+                "/admin/sessions/f1exp/tools-attach",
+                Some(r#"{"computer_id":"mac-a","ttl_secs":1}"#),
+            )
+            .await;
+        assert_eq!(st, 201);
+        let secret_a = body["secret"].as_str().unwrap().to_owned();
+        let mac_a = fake_mac_for(h.addr, "f1exp", "mac-a", &secret_a, "alpha")
+            .await
+            .expect("mac-a attach");
+
+        let (_, use_a) = mcp_post(
+            &url,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"use_computer","arguments":{"computer_id":"mac-a"}}}),
+        )
+        .await;
+        assert_eq!(use_a["result"]["isError"], json!(false));
+
+        // Wait for 1s TTL to expire.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let (_, bare_after_expiry) = mcp_post(
+            &url,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}),
+        )
+        .await;
+        assert_eq!(bare_after_expiry["result"]["isError"], json!(true));
+        assert_eq!(default_calls.load(Ordering::SeqCst), 0);
+
+        let _ = mac_a.await;
+        h.admin(
+            "DELETE",
+            "/admin/sessions/f1exp/tools-attach?all=true",
+            None,
+        )
+        .await;
+        assert_eq!(mac_def.await.unwrap(), close_code::TOOLS_REVOKED);
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "binds sockets and spawns a PTY child"]
+async fn dynamic_list_changed_excludes_double_underscore_tools_from_bare_listing() {
+    use openab_pty::tools::ToolsListMode;
+
+    let h =
+        Harness::start_with_list_mode(Duration::from_secs(60), ToolsListMode::DynamicListChanged)
+            .await;
+    let token = h.create("f2coll").await;
+    let url = h.shell_tools_url("f2coll", &token).await;
+
+    let secret_a = h.mint_tools_for("f2coll", "mac-a").await;
+    let secret_b = h.mint_tools_for("f2coll", "mac-b").await;
+    let mac_a = fake_mac_with_tools(
+        &format!("ws://{}/tools/attach/f2coll/mac-a", h.addr),
+        &secret_a,
+        "alpha",
+        vec!["mac-b__exec".to_owned()],
+    )
+    .await
+    .expect("mac-a attach");
+    let mac_b = fake_mac_with_tools(
+        &format!("ws://{}/tools/attach/f2coll/mac-b", h.addr),
+        &secret_b,
+        "bravo",
+        vec!["exec".to_owned()],
+    )
+    .await
+    .expect("mac-b attach");
+
+    let (_, use_a) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"use_computer","arguments":{"computer_id":"mac-a"}}}),
+    )
+    .await;
+    assert_eq!(use_a["result"]["isError"], json!(false));
+
+    let (_, list) = mcp_post(&url, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"sys_info"));
+    assert!(
+        !names.contains(&"mac-b__exec"),
+        "double-underscore tool from mac-a must not be listed bare: {names:?}"
+    );
+
+    // Calling mac-a__mac-b__exec via prefixed direct channel routes to mac-a.
+    let (_, direct) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mac-a__mac-b__exec","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(
+        direct["result"]["content"][0]["text"],
+        json!("alpha:mac-b__exec")
+    );
+
+    h.admin(
+        "DELETE",
+        "/admin/sessions/f2coll/tools-attach?all=true",
+        None,
+    )
+    .await;
+    assert_eq!(mac_a.await.unwrap(), close_code::TOOLS_REVOKED);
+    assert_eq!(mac_b.await.unwrap(), close_code::TOOLS_REVOKED);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "binds sockets and spawns a PTY child"]
+async fn synchronous_grant_expiry_blocks_prefixed_and_bare_calls_before_sweep() {
+    let h = Harness::start(Duration::from_secs(60)).await;
+    let token = h.create("syncexp").await;
+    let url = h.shell_tools_url("syncexp", &token).await;
+
+    let (st, body) = h
+        .admin(
+            "POST",
+            "/admin/sessions/syncexp/tools-attach",
+            Some(r#"{"computer_id":"mac-a","ttl_secs":1}"#),
+        )
+        .await;
+    assert_eq!(st, 201);
+    let secret_a = body["secret"].as_str().unwrap().to_owned();
+    let mac_a = fake_mac_for(h.addr, "syncexp", "mac-a", &secret_a, "alpha")
+        .await
+        .expect("mac-a attach");
+
+    let (_, use_a) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"use_computer","arguments":{"computer_id":"mac-a"}}}),
+    )
+    .await;
+    assert_eq!(use_a["result"]["isError"], json!(false));
+
+    // Wait just past 1s TTL.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let (_, pref) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mac-a__sys_info","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(pref["result"]["isError"], json!(true));
+
+    let (_, bare) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(bare["result"]["isError"], json!(true));
+
+    let _ = mac_a.await;
+    h.shutdown().await;
 }
