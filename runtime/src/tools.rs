@@ -61,7 +61,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 /// Default lifetime when the mint request omits `ttl_secs`.
 pub const DEFAULT_TOOLS_ATTACH_TTL: Duration = Duration::from_secs(60 * 60);
@@ -106,8 +106,60 @@ pub const MAX_MISSED_PINGS: u32 = 3;
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 /// Name of the tool the runtime answers itself, attached or not.
 pub const STATUS_TOOL: &str = "instance_status";
+/// Name of the discovery tool listing granted/attached computers in the session.
+pub const LIST_COMPUTERS_TOOL: &str = "list_computers";
+/// Name of the selection tool choosing which computer handles bare-name calls.
+pub const USE_COMPUTER_TOOL: &str = "use_computer";
 /// Outbound-frame queue toward the Mac.
 const TO_MAC_QUEUE: usize = 64;
+
+/// Controls how `tools/list` exposes attached computers' tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ToolsListMode {
+    /// Weakened Q3 fallback: `tools/list` always lists `instance_status`,
+    /// `list_computers`, `use_computer`, and all `<computer>__<tool>` prefixed
+    /// tools (plus bare names for the legacy `default` slot). `use_computer`
+    /// sets the bare-name routing target.
+    #[default]
+    AlwaysPrefixed,
+    /// Q3 hybrid: `tools/list` always lists `instance_status`, `list_computers`,
+    /// and `use_computer`; once `use_computer` selects a computer, its tools
+    /// are exposed as bare names and `notifications/tools/list_changed` is
+    /// emitted. `<computer>__<tool>` remains callable as a stateless direct
+    /// channel.
+    DynamicListChanged,
+}
+
+impl ToolsListMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlwaysPrefixed => "always_prefixed",
+            Self::DynamicListChanged => "dynamic_list_changed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComputerSelection {
+    computer: ComputerId,
+    grant_epoch: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SelectionState {
+    Selected(ComputerSelection),
+    /// A prior `use_computer` selection was invalidated (revoked, expired, or
+    /// epoch-rotated). Kept distinct from "never selected" so bare-name calls
+    /// fail closed instead of silently falling back to `default`.
+    Invalidated,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SelectionResolution {
+    None,
+    Selected(ComputerId),
+    Invalidated,
+}
 
 // ---------------------------------------------------------------------------
 // Grants
@@ -162,6 +214,7 @@ pub struct Attached {
     close_code: AtomicU64,
     close_tx: watch::Sender<bool>,
     server_info: Mutex<Option<Value>>,
+    sys_info: Mutex<Option<Value>>,
 }
 
 impl Attached {
@@ -333,13 +386,18 @@ impl CallError {
 /// Held by the server state. The admin routes mint and revoke; the attach route
 /// verifies and installs sockets; the loopback route calls; the ticker sweeps.
 ///
-/// Lock order when multiple maps are held together: `grants` -> `attached`.
+/// Lock order when multiple maps are held together: `grants` -> `attached` -> `selections`.
 pub struct ToolsHub {
     grants: Mutex<HashMap<SlotKey, Grant>>,
     /// Random per-session path component for the loopback endpoint. Created
     /// when a session's child is spawned, so it exists before the CLI can ask.
     loopback_keys: Mutex<HashMap<SessionName, [u8; 32]>>,
     attached: Mutex<HashMap<SlotKey, Arc<Attached>>>,
+    /// Per-session selected computer state for bare-name tool routing.
+    selections: Mutex<HashMap<SessionName, SelectionState>>,
+    /// Per-session broadcast channel for MCP server-to-client notifications
+    /// (such as `notifications/tools/list_changed`).
+    notifications: Mutex<HashMap<SessionName, broadcast::Sender<Value>>>,
     /// Last detach per (session, computer). Recorded when the current socket
     /// goes away or a grant is revoked; forgotten with the session.
     last_detach: Mutex<HashMap<SlotKey, Detach>>,
@@ -353,6 +411,7 @@ pub struct ToolsHub {
     ping_interval: Duration,
     request_timeout: Duration,
     list_timeout: Duration,
+    list_mode: Mutex<ToolsListMode>,
     audit: AuditLogger,
 }
 
@@ -364,6 +423,8 @@ impl ToolsHub {
             grants: Mutex::new(HashMap::new()),
             loopback_keys: Mutex::new(HashMap::new()),
             attached: Mutex::new(HashMap::new()),
+            selections: Mutex::new(HashMap::new()),
+            notifications: Mutex::new(HashMap::new()),
             last_detach: Mutex::new(HashMap::new()),
             attach_rate: Mutex::new(HashMap::new()),
             next_epoch: AtomicU64::new(1),
@@ -373,7 +434,53 @@ impl ToolsHub {
             ping_interval: PING_INTERVAL,
             request_timeout: REQUEST_TIMEOUT,
             list_timeout: TOOLS_LIST_TIMEOUT,
+            list_mode: Mutex::new(ToolsListMode::default()),
             audit,
+        }
+    }
+
+    /// Override the `tools/list` discovery mode ([`ToolsListMode::AlwaysPrefixed`] by default).
+    pub fn with_list_mode(self, mode: ToolsListMode) -> Self {
+        *self.list_mode.lock() = mode;
+        self
+    }
+
+    /// Switch the `tools/list` discovery mode. Intended for startup or test
+    /// configuration before serving; emits `notifications/tools/list_changed`
+    /// to any active subscribers if switched to `DynamicListChanged`.
+    pub fn set_list_mode(&self, mode: ToolsListMode) {
+        *self.list_mode.lock() = mode;
+        if mode == ToolsListMode::DynamicListChanged {
+            let sessions: Vec<SessionName> = self.notifications.lock().keys().cloned().collect();
+            for session in sessions {
+                self.notify_tools_list_changed(&session);
+            }
+        }
+    }
+
+    /// Current `tools/list` discovery mode.
+    pub fn list_mode(&self) -> ToolsListMode {
+        *self.list_mode.lock()
+    }
+
+    /// Subscribe to server-to-client MCP notifications (e.g.
+    /// `notifications/tools/list_changed`) for `session`.
+    pub fn subscribe_notifications(&self, session: &SessionName) -> broadcast::Receiver<Value> {
+        let mut map = self.notifications.lock();
+        map.entry(session.clone())
+            .or_insert_with(|| broadcast::channel(32).0)
+            .subscribe()
+    }
+
+    fn notify_tools_list_changed(&self, session: &SessionName) {
+        if self.list_mode() != ToolsListMode::DynamicListChanged {
+            return;
+        }
+        if let Some(tx) = self.notifications.lock().get(session) {
+            let _ = tx.send(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed"
+            }));
         }
     }
 
@@ -456,14 +563,31 @@ impl ToolsHub {
         let expires_at = cap.map_or(now + ttl, |cap| (now + ttl).min(cap));
         let key = (session.clone(), computer.clone());
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
-        self.grants.lock().insert(
-            key,
-            Grant {
-                hash,
-                expires_at,
-                epoch,
-            },
-        );
+        let selection_cleared = {
+            let mut grants = self.grants.lock();
+            let mut selections = self.selections.lock();
+            grants.insert(
+                key,
+                Grant {
+                    hash,
+                    expires_at,
+                    epoch,
+                },
+            );
+            if matches!(
+                selections.get(session),
+                Some(SelectionState::Selected(sel))
+                    if sel.computer == *computer && sel.grant_epoch != epoch
+            ) {
+                selections.insert(session.clone(), SelectionState::Invalidated);
+                true
+            } else {
+                false
+            }
+        };
+        if selection_cleared {
+            self.notify_tools_list_changed(session);
+        }
         self.audit.record(
             AuditEvent::new(AuditKind::ToolsGrantMinted)
                 .session_name(session)
@@ -481,10 +605,20 @@ impl ToolsHub {
     /// `code`. Returns whether there was anything to revoke.
     pub fn revoke(&self, session: &SessionName, computer: &ComputerId, code: u16) -> bool {
         let key = (session.clone(), computer.clone());
-        let (grant, attached) = {
+        let (grant, attached, selection_cleared) = {
             let mut grants = self.grants.lock();
             let mut attached_map = self.attached.lock();
-            (grants.remove(&key), attached_map.remove(&key))
+            let mut selections = self.selections.lock();
+            let cleared = if matches!(
+                selections.get(session),
+                Some(SelectionState::Selected(sel)) if sel.computer == *computer
+            ) {
+                selections.insert(session.clone(), SelectionState::Invalidated);
+                true
+            } else {
+                false
+            };
+            (grants.remove(&key), attached_map.remove(&key), cleared)
         };
         if let Some(grant) = &grant {
             self.audit.record(
@@ -500,6 +634,9 @@ impl ToolsHub {
         let revoked = grant.is_some() || attached.is_some();
         if revoked {
             self.record_detach(session, computer, code);
+        }
+        if selection_cleared {
+            self.notify_tools_list_changed(session);
         }
         revoked
     }
@@ -618,18 +755,29 @@ impl ToolsHub {
         Ok(())
     }
 
-    fn grant_expiry(&self, session: &SessionName, computer: &ComputerId) -> Option<Instant> {
+    fn has_active_grant(&self, session: &SessionName, computer: &ComputerId) -> bool {
+        let now = Instant::now();
         self.grants
             .lock()
             .get(&(session.clone(), computer.clone()))
+            .is_some_and(|grant| grant.expires_at > now)
+    }
+
+    fn grant_expiry(&self, session: &SessionName, computer: &ComputerId) -> Option<Instant> {
+        let now = Instant::now();
+        self.grants
+            .lock()
+            .get(&(session.clone(), computer.clone()))
+            .filter(|grant| grant.expires_at > now)
             .map(|grant| grant.expires_at)
     }
 
     fn any_grant_expiry(&self, session: &SessionName) -> Option<Instant> {
+        let now = Instant::now();
         self.grants
             .lock()
             .iter()
-            .filter(|((s, _), _)| s == session)
+            .filter(|((s, _), g)| s == session && g.expires_at > now)
             .map(|(_, g)| g.expires_at)
             .max()
     }
@@ -685,6 +833,8 @@ impl ToolsHub {
     pub fn forget_session(&self, session: &SessionName) {
         self.loopback_keys.lock().remove(session);
         self.revoke_session(session, close_code::SESSION_ENDED);
+        self.selections.lock().remove(session);
+        self.notifications.lock().remove(session);
         self.last_detach.lock().retain(|(s, _), _| s != session);
         self.attach_rate.lock().retain(|(s, _), _| s != session);
     }
@@ -740,6 +890,7 @@ impl ToolsHub {
             close_code: AtomicU64::new(0),
             close_tx,
             server_info: Mutex::new(None),
+            sys_info: Mutex::new(None),
         });
         let key = (session.clone(), computer.clone());
         let (grant_valid, evicted) = {
@@ -783,6 +934,12 @@ impl ToolsHub {
                 .source(&peer)
                 .detail(format!("computer={computer}")),
         );
+        if matches!(
+            self.selections.lock().get(&session),
+            Some(SelectionState::Selected(sel)) if sel.computer == computer
+        ) {
+            self.notify_tools_list_changed(&session);
+        }
 
         let (mut sink, mut stream) = socket.split();
         let mut writer_close_rx = attached.close_tx.subscribe();
@@ -936,6 +1093,12 @@ impl ToolsHub {
                 map.remove(&key);
                 drop(map);
                 self.record_detach(&session, &computer, code);
+                if matches!(
+                    self.selections.lock().get(&session),
+                    Some(SelectionState::Selected(sel)) if sel.computer == computer
+                ) {
+                    self.notify_tools_list_changed(&session);
+                }
             }
         }
         if tokio::time::timeout(Duration::from_secs(2), &mut writer)
@@ -972,6 +1135,49 @@ impl ToolsHub {
         slots
     }
 
+    /// Resolve the active `use_computer` selection for `session`, transitioning
+    /// it to `SelectionState::Invalidated` if the grant expired, was revoked,
+    /// or rotated epoch.
+    fn resolve_selection_state(&self, session: &SessionName) -> SelectionResolution {
+        let now = Instant::now();
+        let (resolution, invalidated_now) = {
+            let grants = self.grants.lock();
+            let mut selections = self.selections.lock();
+            match selections.get(session) {
+                None => (SelectionResolution::None, false),
+                Some(SelectionState::Invalidated) => (SelectionResolution::Invalidated, false),
+                Some(SelectionState::Selected(sel)) => {
+                    let valid = grants
+                        .get(&(session.clone(), sel.computer.clone()))
+                        .is_some_and(|g| g.expires_at > now && g.epoch == sel.grant_epoch);
+                    if valid {
+                        (SelectionResolution::Selected(sel.computer.clone()), false)
+                    } else {
+                        selections.insert(session.clone(), SelectionState::Invalidated);
+                        (SelectionResolution::Invalidated, true)
+                    }
+                }
+            }
+        };
+        if invalidated_now {
+            self.notify_tools_list_changed(session);
+        }
+        resolution
+    }
+
+    fn resolve_selection(&self, session: &SessionName) -> Option<ComputerId> {
+        match self.resolve_selection_state(session) {
+            SelectionResolution::Selected(comp) => Some(comp),
+            SelectionResolution::None | SelectionResolution::Invalidated => None,
+        }
+    }
+
+    /// Currently selected computer for `session` if its grant and epoch are
+    /// still valid.
+    pub fn selected_computer(&self, session: &SessionName) -> Option<ComputerId> {
+        self.resolve_selection(session)
+    }
+
     // -- loopback surface -------------------------------------------------------
 
     /// Answer one JSON-RPC message from the CLI. `None` means "notification,
@@ -993,16 +1199,28 @@ impl ToolsHub {
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "tools/list" => Some(self.tools_list(session, id, request).await),
             "tools/call" => Some(self.tools_call(session, id, request).await),
-            _ => match self.attached_for(session, &ComputerId::default_slot()) {
-                Some(attached) => {
-                    Some(forward_with_timeout(&attached, id, request, self.request_timeout).await)
+            _ => {
+                let target = match self.resolve_selection_state(session) {
+                    SelectionResolution::Selected(comp) => Some(comp),
+                    SelectionResolution::Invalidated => None,
+                    SelectionResolution::None => (self.list_mode()
+                        == ToolsListMode::AlwaysPrefixed)
+                        .then(ComputerId::default_slot),
+                };
+                match target
+                    .filter(|comp| self.has_active_grant(session, comp))
+                    .and_then(|comp| self.attached_for(session, &comp))
+                {
+                    Some(attached) => Some(
+                        forward_with_timeout(&attached, id, request, self.request_timeout).await,
+                    ),
+                    None => Some(rpc_error(
+                        id,
+                        -32601,
+                        "method not available: no computer is selected or attached to this session",
+                    )),
                 }
-                None => Some(rpc_error(
-                    id,
-                    -32601,
-                    "method not available: no default Mac is attached to this session",
-                )),
-            },
+            }
         }
     }
 
@@ -1037,56 +1255,85 @@ impl ToolsHub {
     }
 
     async fn tools_list(&self, session: &SessionName, id: Value, request: Value) -> Value {
-        let status_tool = json!({
-            "name": STATUS_TOOL,
-            "description": "Whether a Mac is attached to this PTY session through openab-pty, and for how long the grant lasts. Answered by the runtime itself; works even when nothing is attached.",
-            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-        });
-        let slots = self.attached_for_session(session);
-        if slots.is_empty() {
-            return json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [status_tool] } });
-        }
-        let list_timeout = self.list_timeout;
-        let futures = slots.into_iter().map(|(computer, attached)| {
-            let req = request.clone();
-            async move {
-                let res = attached.call_with_timeout(req, list_timeout).await;
-                (computer, res)
-            }
-        });
-        let results = join_all(futures).await;
-        let mut merged_tools: Vec<Value> = Vec::new();
-        for (computer, res) in results {
-            let Ok(mut response) = res else {
-                // Single-computer timeout or error is isolated: skip this slot
-                // without failing or blocking the remaining attached computers.
-                continue;
-            };
-            let Some(tools) = response
-                .get_mut("result")
-                .and_then(|r| r.get_mut("tools"))
-                .and_then(Value::as_array_mut)
-            else {
-                continue;
-            };
-            for mut tool in tools.drain(..) {
-                let Some(tool_name) = tool.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                if tool_name == STATUS_TOOL {
-                    continue;
-                }
-                if !computer.is_default() || tool_name.contains("__") {
-                    let prefixed = format!("{}__{}", computer.as_str(), tool_name);
-                    if let Some(obj) = tool.as_object_mut() {
-                        obj.insert("name".into(), Value::String(prefixed));
+        let mut local_tools = local_discovery_tools();
+        match self.list_mode() {
+            ToolsListMode::DynamicListChanged => {
+                let mut tools = Vec::new();
+                if let Some(selected) = self.resolve_selection(session) {
+                    if let Some(attached) = self.attached_for(session, &selected) {
+                        if let Ok(mut response) =
+                            attached.call_with_timeout(request, self.list_timeout).await
+                        {
+                            if let Some(remote_tools) = response
+                                .get_mut("result")
+                                .and_then(|r| r.get_mut("tools"))
+                                .and_then(Value::as_array_mut)
+                            {
+                                for tool in remote_tools.drain(..) {
+                                    let Some(tool_name) = tool.get("name").and_then(Value::as_str)
+                                    else {
+                                        continue;
+                                    };
+                                    if is_local_tool_name(tool_name) || tool_name.contains("__") {
+                                        continue;
+                                    }
+                                    tools.push(tool);
+                                }
+                            }
+                        }
                     }
                 }
-                merged_tools.push(tool);
+                tools.append(&mut local_tools);
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } })
+            }
+            ToolsListMode::AlwaysPrefixed => {
+                let slots = self.attached_for_session(session);
+                if slots.is_empty() {
+                    return json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": local_tools } });
+                }
+                let list_timeout = self.list_timeout;
+                let futures = slots.into_iter().map(|(computer, attached)| {
+                    let req = request.clone();
+                    async move {
+                        let res = attached.call_with_timeout(req, list_timeout).await;
+                        (computer, res)
+                    }
+                });
+                let results = join_all(futures).await;
+                let mut merged_tools: Vec<Value> = Vec::new();
+                for (computer, res) in results {
+                    let Ok(mut response) = res else {
+                        // Single-computer timeout or error is isolated: skip this slot
+                        // without failing or blocking the remaining attached computers.
+                        continue;
+                    };
+                    let Some(tools) = response
+                        .get_mut("result")
+                        .and_then(|r| r.get_mut("tools"))
+                        .and_then(Value::as_array_mut)
+                    else {
+                        continue;
+                    };
+                    for mut tool in tools.drain(..) {
+                        let Some(tool_name) = tool.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        if is_local_tool_name(tool_name) {
+                            continue;
+                        }
+                        if !computer.is_default() || tool_name.contains("__") {
+                            let prefixed = format!("{}__{}", computer.as_str(), tool_name);
+                            if let Some(obj) = tool.as_object_mut() {
+                                obj.insert("name".into(), Value::String(prefixed));
+                            }
+                        }
+                        merged_tools.push(tool);
+                    }
+                }
+                merged_tools.append(&mut local_tools);
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": merged_tools } })
             }
         }
-        merged_tools.push(status_tool);
-        json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": merged_tools } })
     }
 
     async fn tools_call(&self, session: &SessionName, id: Value, mut request: Value) -> Value {
@@ -1097,6 +1344,7 @@ impl ToolsHub {
             .unwrap_or_default()
             .to_owned();
         if name == STATUS_TOOL {
+            self.audit_tools_call(session, "local", "local", "local_status");
             let slots = self.attached_for_session(session);
             let status = if slots.is_empty() {
                 self.detached_status(session)
@@ -1118,43 +1366,258 @@ impl ToolsHub {
                     "in_flight": first["in_flight"],
                 })
             };
-            return json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "content": [{ "type": "text", "text": status.to_string() }],
-                    "structuredContent": status,
-                    "isError": false
-                }
-            });
+            return tool_ok_result(id, status);
+        }
+        if name == LIST_COMPUTERS_TOOL {
+            self.audit_tools_call(session, "local", "local", "local_list_computers");
+            return self.list_computers_call(session, id);
+        }
+        if name == USE_COMPUTER_TOOL {
+            return self.use_computer_call(session, id, &request);
         }
         if let Some((comp_str, tool_name)) = name.split_once("__") {
             let Ok(computer) = ComputerId::parse(comp_str) else {
+                self.audit_tools_call(session, "invalid", "prefixed", "invalid_computer_id");
                 return tool_error_result(id, CallError::NotAttached.message());
             };
+            if !self.has_active_grant(session, &computer) {
+                self.audit_tools_call(session, computer.as_str(), "prefixed", "grant_expired");
+                return tool_error_result(id, CallError::NotAttached.message());
+            }
             if let Some(params) = request.get_mut("params").and_then(Value::as_object_mut) {
                 params.insert("name".into(), Value::String(tool_name.to_owned()));
             }
             return match self.attached_for(session, &computer) {
                 Some(attached) => {
-                    forward_with_timeout(&attached, id, request, self.request_timeout).await
+                    self.audit_tools_call(session, computer.as_str(), "prefixed", "forwarded");
+                    let resp =
+                        forward_with_timeout(&attached, id, request, self.request_timeout).await;
+                    cache_sys_info_if_applicable(&attached, tool_name, &resp);
+                    resp
                 }
                 None if self.grant_expiry(session, &computer).is_some() => {
+                    self.audit_tools_call(
+                        session,
+                        computer.as_str(),
+                        "prefixed",
+                        "detached_grant_pending",
+                    );
                     tool_error_result(id, REDIAL_HINT)
                 }
-                None => tool_error_result(id, CallError::NotAttached.message()),
+                None => {
+                    self.audit_tools_call(session, computer.as_str(), "prefixed", "not_attached");
+                    tool_error_result(id, CallError::NotAttached.message())
+                }
             };
         }
-        let default_comp = ComputerId::default_slot();
-        match self.attached_for(session, &default_comp) {
-            Some(attached) => {
-                forward_with_timeout(&attached, id, request, self.request_timeout).await
+
+        // Bare-name tool call: route to the selected computer (bound to
+        // `(session, grant_epoch)`). If a prior selection was invalidated,
+        // fail closed and never fall back to `default`.
+        match self.resolve_selection_state(session) {
+            SelectionResolution::Selected(selected) => {
+                if !self.has_active_grant(session, &selected) {
+                    self.audit_tools_call(session, selected.as_str(), "selected", "grant_expired");
+                    return tool_error_result(id, NO_COMPUTER_SELECTED_HINT);
+                }
+                return match self.attached_for(session, &selected) {
+                    Some(attached) => {
+                        self.audit_tools_call(session, selected.as_str(), "selected", "forwarded");
+                        let resp =
+                            forward_with_timeout(&attached, id, request, self.request_timeout)
+                                .await;
+                        cache_sys_info_if_applicable(&attached, &name, &resp);
+                        resp
+                    }
+                    None if self.grant_expiry(session, &selected).is_some() => {
+                        self.audit_tools_call(
+                            session,
+                            selected.as_str(),
+                            "selected",
+                            "detached_grant_pending",
+                        );
+                        tool_error_result(id, REDIAL_HINT)
+                    }
+                    None => {
+                        self.audit_tools_call(
+                            session,
+                            selected.as_str(),
+                            "selected",
+                            "not_attached",
+                        );
+                        tool_error_result(id, NO_COMPUTER_SELECTED_HINT)
+                    }
+                };
             }
-            // A tool error, not a protocol error: the agent reads the text and
-            // can tell the human, instead of its MCP client tearing down.
-            None if self.any_grant_expiry(session).is_some() => tool_error_result(id, REDIAL_HINT),
-            None => tool_error_result(id, CallError::NotAttached.message()),
+            SelectionResolution::Invalidated => {
+                self.audit_tools_call(session, "none", "bare", "selection_invalidated");
+                return tool_error_result(id, NO_COMPUTER_SELECTED_HINT);
+            }
+            SelectionResolution::None => {}
         }
+
+        if self.list_mode() == ToolsListMode::AlwaysPrefixed {
+            let default_comp = ComputerId::default_slot();
+            if self.has_active_grant(session, &default_comp) {
+                if let Some(attached) = self.attached_for(session, &default_comp) {
+                    self.audit_tools_call(session, default_comp.as_str(), "default", "forwarded");
+                    let resp =
+                        forward_with_timeout(&attached, id, request, self.request_timeout).await;
+                    cache_sys_info_if_applicable(&attached, &name, &resp);
+                    return resp;
+                }
+            }
+            if !self.attached_for_session(session).is_empty() {
+                self.audit_tools_call(session, "none", "bare", "no_computer_selected");
+                return tool_error_result(id, NO_COMPUTER_SELECTED_HINT);
+            }
+            if self.any_grant_expiry(session).is_some() {
+                self.audit_tools_call(session, "none", "bare", "detached_grant_pending");
+                return tool_error_result(id, REDIAL_HINT);
+            }
+        }
+
+        self.audit_tools_call(session, "none", "bare", "no_computer_selected");
+        tool_error_result(id, NO_COMPUTER_SELECTED_HINT)
+    }
+
+    fn list_computers_call(&self, session: &SessionName, id: Value) -> Value {
+        let selected = self.resolve_selection(session);
+        let now = Instant::now();
+        let grants = self.grants.lock();
+        let attached = self.attached.lock();
+        let mut comp_names: Vec<ComputerId> = grants
+            .iter()
+            .filter(|((s, _), g)| s == session && g.expires_at > now)
+            .map(|((_, c), _)| c.clone())
+            .chain(
+                attached
+                    .iter()
+                    .filter(|((s, _), a)| s == session && !a.is_closed())
+                    .map(|((_, c), _)| c.clone()),
+            )
+            .collect();
+        comp_names.sort();
+        comp_names.dedup();
+
+        let computers: Vec<Value> = comp_names
+            .into_iter()
+            .map(|comp| {
+                let key = (session.clone(), comp.clone());
+                let grant = grants.get(&key).filter(|g| g.expires_at > now);
+                let live = attached.get(&key).filter(|a| !a.is_closed());
+                let is_selected = selected.as_ref() == Some(&comp);
+                json!({
+                    "computer_id": comp.as_str(),
+                    "attached": live.is_some(),
+                    "granted": grant.is_some(),
+                    "grant_expires_in_secs": grant.map(|g| g.expires_at.saturating_duration_since(now).as_secs()),
+                    "selected": is_selected,
+                    "peer": live.map(|a| a.peer.clone()),
+                    "attached_for_secs": live.map(|a| a.since.elapsed().as_secs()),
+                    "server_info": live.and_then(|a| a.server_info.lock().clone()),
+                    "sys_info": live.and_then(|a| a.sys_info.lock().clone()),
+                })
+            })
+            .collect();
+        drop(attached);
+        drop(grants);
+
+        let payload = json!({
+            "session": session.as_str(),
+            "selected_computer": selected.as_ref().map(ComputerId::as_str),
+            "tools_list_mode": self.list_mode().as_str(),
+            "computers": computers,
+        });
+        tool_ok_result(id, payload)
+    }
+
+    fn use_computer_call(&self, session: &SessionName, id: Value, request: &Value) -> Value {
+        let raw_comp = request
+            .get("params")
+            .and_then(|p| p.get("arguments"))
+            .and_then(|a| a.get("computer_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(raw_comp) = raw_comp else {
+            self.audit_tools_call(session, "invalid", "local", "missing_computer_id");
+            return tool_error_result(id, "use_computer requires a non-empty string 'computer_id'");
+        };
+        let Ok(computer) = ComputerId::parse(raw_comp) else {
+            self.audit_tools_call(session, "invalid", "local", "invalid_computer_id");
+            return tool_error_result(
+                id,
+                &format!("invalid computer_id {raw_comp:?}; call list_computers to see available computers"),
+            );
+        };
+
+        let now = Instant::now();
+        let key = (session.clone(), computer.clone());
+        let grant_epoch = {
+            let grants = self.grants.lock();
+            let attached = self.attached.lock();
+            let Some(grant) = grants.get(&key).filter(|g| g.expires_at > now) else {
+                self.audit_tools_call(session, computer.as_str(), "local", "not_granted");
+                return tool_error_result(
+                    id,
+                    &format!(
+                        "computer {computer} has no active grant in this session; call list_computers to see available computers"
+                    ),
+                );
+            };
+            let Some(live) = attached.get(&key).filter(|a| !a.is_closed()) else {
+                self.audit_tools_call(session, computer.as_str(), "local", "not_attached");
+                return tool_error_result(
+                    id,
+                    &format!(
+                        "computer {computer} is granted but not currently attached; wait for it to redial or call list_computers"
+                    ),
+                );
+            };
+            let _ = live;
+            let mut selections = self.selections.lock();
+            selections.insert(
+                session.clone(),
+                SelectionState::Selected(ComputerSelection {
+                    computer: computer.clone(),
+                    grant_epoch: grant.epoch,
+                }),
+            );
+            grant.epoch
+        };
+
+        self.audit_tools_call(session, computer.as_str(), "local", "local_use_computer");
+        let list_changed_notified = self.list_mode() == ToolsListMode::DynamicListChanged;
+        if list_changed_notified {
+            self.notify_tools_list_changed(session);
+        }
+
+        let payload = json!({
+            "selected": true,
+            "session": session.as_str(),
+            "computer_id": computer.as_str(),
+            "grant_epoch": grant_epoch,
+            "tools_list_mode": self.list_mode().as_str(),
+            "list_changed_notified": list_changed_notified,
+        });
+        tool_ok_result(id, payload)
+    }
+
+    fn audit_tools_call(
+        &self,
+        session: &SessionName,
+        computer: &str,
+        route: &'static str,
+        outcome: &'static str,
+    ) {
+        self.audit.record(
+            AuditEvent::new(AuditKind::ToolsCall)
+                .session_name(session)
+                .detail(format!(
+                    "computer={computer} route={route} outcome={outcome}"
+                )),
+        );
     }
 
     /// `instance_status` while nothing is attached. `grant_pending` alone reads
@@ -1207,6 +1670,7 @@ impl ToolsHub {
             self.grants.lock().keys().map(|(s, _)| s.clone()).collect();
         known.extend(self.attached.lock().keys().map(|(s, _)| s.clone()));
         known.extend(self.loopback_keys.lock().keys().cloned());
+        known.extend(self.selections.lock().keys().cloned());
         known.extend(self.last_detach.lock().keys().map(|(s, _)| s.clone()));
         known.extend(self.attach_rate.lock().keys().map(|(s, _)| s.clone()));
         known.sort();
@@ -1243,6 +1707,8 @@ impl ToolsHub {
         let mut out = serde_json::Map::new();
         let grants = self.grants.lock();
         let attached = self.attached.lock();
+        let selections = self.selections.lock();
+        let list_mode = self.list_mode().as_str();
         let mut names: Vec<SessionName> = grants
             .keys()
             .chain(attached.keys())
@@ -1296,6 +1762,14 @@ impl ToolsHub {
                 );
             }
 
+            let selected_computer = selections.get(&name).and_then(|state| match state {
+                SelectionState::Selected(sel) => grants
+                    .get(&(name.clone(), sel.computer.clone()))
+                    .is_some_and(|g| g.expires_at > now && g.epoch == sel.grant_epoch)
+                    .then_some(sel.computer.as_str()),
+                SelectionState::Invalidated => None,
+            });
+
             out.insert(
                 name.as_str().to_owned(),
                 json!({
@@ -1303,6 +1777,8 @@ impl ToolsHub {
                     "grant_expires_in_secs": max_expires,
                     "attached": any_attached,
                     "peer": first_peer,
+                    "selected_computer": selected_computer,
+                    "tools_list_mode": list_mode,
                     "computers": computers,
                 }),
             );
@@ -1340,6 +1816,18 @@ pub fn rpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+fn tool_ok_result(id: Value, payload: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": payload.to_string() }],
+            "structuredContent": payload,
+            "isError": false
+        }
+    })
+}
+
 fn tool_error_result(id: Value, text: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -1347,6 +1835,66 @@ fn tool_error_result(id: Value, text: &str) -> Value {
         "result": { "content": [{ "type": "text", "text": text }], "isError": true }
     })
 }
+
+fn is_local_tool_name(name: &str) -> bool {
+    matches!(name, STATUS_TOOL | LIST_COMPUTERS_TOOL | USE_COMPUTER_TOOL)
+}
+
+fn local_discovery_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": STATUS_TOOL,
+            "description": "Whether a Mac is attached to this PTY session through openab-pty, and for how long the grant lasts. Answered by the runtime itself; works even when nothing is attached.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": LIST_COMPUTERS_TOOL,
+            "description": "List all computers granted or attached to this PTY session, with attested attachment status, grant expiry, whether each is selected for bare-name tool calls, and server/sys_info summary.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        }),
+        json!({
+            "name": USE_COMPUTER_TOOL,
+            "description": "Select which attached computer handles bare-name tool calls in this session. Prefixed <computer>__<tool> calls remain available as a stateless direct channel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "computer_id": {
+                        "type": "string",
+                        "description": "The computer_id to select (as returned by list_computers)."
+                    }
+                },
+                "required": ["computer_id"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
+fn cache_sys_info_if_applicable(attached: &Attached, tool_name: &str, response: &Value) {
+    if tool_name != "sys_info" {
+        return;
+    }
+    let Some(result) = response.get("result") else {
+        return;
+    };
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return;
+    }
+    let summary = result.get("structuredContent").cloned().or_else(|| {
+        result
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .cloned()
+    });
+    if let Some(summary) = summary {
+        *attached.sys_info.lock() = Some(summary);
+    }
+}
+
+/// What an agent is told when a bare-name `tools/call` has no valid selection.
+pub const NO_COMPUTER_SELECTED_HINT: &str = "No computer is selected for bare-name tool calls (or the selected computer's grant expired or was revoked). Call list_computers to inspect available computers and use_computer to select one, or call <computer>__<tool> directly.";
 
 /// Close reason text for the tools socket, covering the codes it can carry.
 pub fn close_reason(code: u16) -> &'static str {
@@ -1603,7 +2151,10 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec![STATUS_TOOL]);
+        assert_eq!(
+            names,
+            vec![STATUS_TOOL, LIST_COMPUTERS_TOOL, USE_COMPUTER_TOOL]
+        );
 
         let status = hub
             .handle_loopback(
@@ -1920,6 +2471,7 @@ mod tests {
             close_code: AtomicU64::new(0),
             close_tx,
             server_info: Mutex::new(None),
+            sys_info: Mutex::new(None),
         };
         let start = Instant::now();
         let res = attached

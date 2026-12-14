@@ -108,6 +108,7 @@ impl Harness {
                 tools_attach_ttl_ceiling: openab_pty::tools::DEFAULT_TOOLS_ATTACH_MAX_TTL,
                 tools_ping_interval: openab_pty::tools::PING_INTERVAL,
                 admin_session_ttl,
+                ..Default::default()
             },
         );
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

@@ -12,6 +12,7 @@
 
 use crate::admin_auth::parse_verifier_hash;
 use crate::session::{MISSED_PINGS_BEFORE_DETACHED, PING_INTERVAL, TTL_WARNING_LEAD};
+use crate::tools::ToolsListMode;
 use crate::Error;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -95,6 +96,9 @@ pub struct PtyConfig {
     /// Upper bound on short-lived admin session tokens minted from the
     /// bootstrap credential (`1s..=24h`, default `1h`).
     pub admin_session_ttl: Duration,
+    /// How `tools/list` exposes attached computers' tools (`always_prefixed` or
+    /// `dynamic_list_changed`, default `always_prefixed`).
+    pub tools_list_mode: ToolsListMode,
 }
 
 const PTY_KEYS: &[&str] = &[
@@ -116,6 +120,7 @@ const PTY_KEYS: &[&str] = &[
     "tools_attach_ttl",
     "tools_attach_ttl_ceiling",
     "admin_session_ttl",
+    "tools_list_mode",
 ];
 
 /// Parse and fail-closed validate a delivered PTY projection.
@@ -185,6 +190,11 @@ pub fn validate_projection(input: &str) -> Result<PtyConfig, Error> {
         tools_attach_ttl: duration_with_default(pty, "tools_attach_ttl", "24h")?,
         tools_attach_ttl_ceiling: duration_with_default(pty, "tools_attach_ttl_ceiling", "24h")?,
         admin_session_ttl: duration_with_default(pty, "admin_session_ttl", "1h")?,
+        tools_list_mode: parse_tools_list_mode(string_with_default(
+            pty,
+            "tools_list_mode",
+            "always_prefixed",
+        )?)?,
         kill_domain_requirement: parse_kill_domain(string_with_default(
             pty,
             "kill_domain_tier",
@@ -377,6 +387,16 @@ fn parse_kill_domain(value: &str) -> Result<KillDomainRequirement, Error> {
         "tier2-required" => Ok(KillDomainRequirement::Tier2Required),
         _ => Err(Error::Config(
             "kill_domain_tier must be tier1 or tier2-required".into(),
+        )),
+    }
+}
+
+fn parse_tools_list_mode(value: &str) -> Result<ToolsListMode, Error> {
+    match value {
+        "always_prefixed" => Ok(ToolsListMode::AlwaysPrefixed),
+        "dynamic_list_changed" => Ok(ToolsListMode::DynamicListChanged),
+        _ => Err(Error::Config(
+            "tools_list_mode must be always_prefixed or dynamic_list_changed".into(),
         )),
     }
 }
