@@ -1258,7 +1258,7 @@ fn admin_failure_response(failure: AdminAuthFailure) -> Response {
         AdminAuthFailure::Busy => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         AdminAuthFailure::Throttled { retry_after } => (
             StatusCode::TOO_MANY_REQUESTS,
-            [("retry-after", retry_after.as_secs().max(1).to_string())],
+            [("retry-after", retry_after_secs(retry_after))],
         )
             .into_response(),
     }
@@ -2546,5 +2546,30 @@ mod tests {
         assert_eq!(retry_after_secs(Duration::from_millis(1)), "1");
         assert_eq!(retry_after_secs(Duration::from_millis(4001)), "5");
         assert_eq!(retry_after_secs(Duration::from_secs(5)), "5");
+    }
+
+    #[test]
+    fn admin_failure_response_throttled_uses_ceiling_retry_after() {
+        let cases = [
+            (Duration::ZERO, "1"),
+            (Duration::from_millis(1), "1"),
+            (Duration::from_millis(1_500), "2"),
+            (Duration::from_millis(4_001), "5"),
+            (Duration::from_secs(5), "5"),
+        ];
+        for (retry_after, expected) in cases {
+            let resp = admin_failure_response(AdminAuthFailure::Throttled { retry_after });
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            let header = resp
+                .headers()
+                .get("retry-after")
+                .expect("429 response must include retry-after header")
+                .to_str()
+                .expect("retry-after header must be valid ASCII");
+            assert_eq!(
+                header, expected,
+                "unexpected retry-after for {retry_after:?}"
+            );
+        }
     }
 }
