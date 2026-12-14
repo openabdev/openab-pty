@@ -282,6 +282,7 @@ async fn run(
         tools_attach_ttl_ceiling: projection.tools_attach_ttl_ceiling,
         tools_ping_interval: openab_pty::tools::PING_INTERVAL,
         admin_session_ttl: projection.admin_session_ttl,
+        tools_list_mode: projection.tools_list_mode,
     };
     let tools_listen = projection.tools_listen.clone();
 

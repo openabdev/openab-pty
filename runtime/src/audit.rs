@@ -50,6 +50,7 @@ pub enum AuditKind {
     ToolsAuthFailure,
     ToolsAttach,
     ToolsDetach,
+    ToolsCall,
 }
 
 /// One redacted audit record. `credential_fingerprint` is derived only from a

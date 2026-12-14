@@ -476,6 +476,8 @@ pub struct ServerConfig {
     pub tools_ping_interval: Duration,
     /// Upper bound on short-lived admin session tokens (`POST /admin/auth/sessions`).
     pub admin_session_ttl: Duration,
+    /// How `tools/list` exposes attached computers' tools.
+    pub tools_list_mode: tools::ToolsListMode,
 }
 
 impl Default for ServerConfig {
@@ -489,6 +491,7 @@ impl Default for ServerConfig {
             tools_attach_ttl_ceiling: tools::DEFAULT_TOOLS_ATTACH_MAX_TTL,
             tools_ping_interval: tools::PING_INTERVAL,
             admin_session_ttl: DEFAULT_ADMIN_SESSION_TTL,
+            tools_list_mode: tools::ToolsListMode::default(),
         }
     }
 }
@@ -527,7 +530,8 @@ impl AppState {
         let admin_sessions = AdminSessionStore::new(config.admin_session_ttl, audit.clone());
         let tools = Arc::new(
             ToolsHub::new(config.tools_attach_ttl, audit.clone())
-                .with_ping_interval(config.tools_ping_interval),
+                .with_ping_interval(config.tools_ping_interval)
+                .with_list_mode(config.tools_list_mode),
         );
         Arc::new(Self {
             manager,
@@ -599,13 +603,13 @@ pub fn tools_router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(|| async { "ok\n" }))
         .route(
             "/mcp/{session}/{key}",
-            post(tools_loopback).get(tools_loopback_no_stream),
+            post(tools_loopback).get(tools_loopback_stream),
         )
         // Session-independent form: the session is whoever owns the bearer key.
         // One static MCP config then serves every session in a shared workspace.
         .route(
             "/mcp",
-            post(tools_loopback_bearer).get(tools_loopback_no_stream),
+            post(tools_loopback_bearer).get(tools_loopback_stream_bearer),
         )
         .layer(DefaultBodyLimit::max(tools::MAX_LOOPBACK_BODY_BYTES))
         .with_state(state)
@@ -1858,15 +1862,70 @@ async fn serve_loopback(state: &Arc<AppState>, name: &SessionName, body: &[u8]) 
     }
 }
 
-/// `GET /mcp/...` is the Streamable HTTP server-push stream. There is nothing to
-/// push — the Mac's notifications are not relayed — so say so rather than hold
-/// an SSE connection open that will never carry a frame.
-async fn tools_loopback_no_stream() -> Response {
-    (
-        StatusCode::METHOD_NOT_ALLOWED,
-        [("allow", "POST")],
-        "this MCP endpoint answers POST only; it has no server-to-client stream",
-    )
+/// `GET /mcp/{session}/{key}`: in `DynamicListChanged` mode, serves an SSE
+/// stream of server-to-client notifications (e.g. `notifications/tools/list_changed`).
+/// In `AlwaysPrefixed` mode, returns `405 Method Not Allowed`.
+async fn tools_loopback_stream(
+    State(state): State<Arc<AppState>>,
+    Path((session, key)): Path<(String, String)>,
+) -> Response {
+    let Ok(name) = SessionName::parse(&session) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if state.manager.get(&name).is_none() || !state.tools.check_loopback_key(&name, &key) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_loopback_stream(&state, &name)
+}
+
+async fn tools_loopback_stream_bearer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let unauthorized = || {
+        (
+            StatusCode::UNAUTHORIZED,
+            [("www-authenticate", "Bearer")],
+            "send Authorization: Bearer $OPENAB_TOOLS_MCP_TOKEN",
+        )
+            .into_response()
+    };
+    let Some(key) = bearer_token(&headers) else {
+        return unauthorized();
+    };
+    let Some(name) = state.tools.session_for_loopback_key(key) else {
+        return unauthorized();
+    };
+    if state.manager.get(&name).is_none() {
+        return unauthorized();
+    }
+    serve_loopback_stream(&state, &name)
+}
+
+fn serve_loopback_stream(state: &Arc<AppState>, name: &SessionName) -> Response {
+    if state.tools.list_mode() != tools::ToolsListMode::DynamicListChanged {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [("allow", "POST")],
+            "this MCP endpoint answers POST only; it has no server-to-client stream",
+        )
+            .into_response();
+    }
+    let rx = state.tools.subscribe_notifications(name);
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    let event = axum::response::sse::Event::default().data(msg.to_string());
+                    return Some((Ok::<_, std::convert::Infallible>(event), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    axum::response::sse::Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response()
 }
 
