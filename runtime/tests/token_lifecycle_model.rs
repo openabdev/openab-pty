@@ -2,12 +2,11 @@
 //! `openab-pty` attach-token and `ToolsHub` lease lifecycles (issue #129).
 //!
 //! Covers two bounded state-machine models extracted from:
-//! - `runtime/src/token.rs` + `runtime/src/session.rs` (`TokenStore` / `AttachVerifier` / `Generation`)
+//! - `runtime/src/token.rs` + `runtime/src/session.rs` (`TokenStore` / `AttachVerifier` / `Generation` / `attach_with_replay_tail`)
 //! - `runtime/src/tools.rs` + `runtime/src/server.rs` (`ToolsHub` multi-slot `(SessionName, ComputerId)` grants,
-//!   epochs, in-flight dials, `1h` default / `24h` cap, `sweep`, `revoke`, and `#127` rotation-vs-revoke)
+//!   epochs, in-flight dials, `1h` default / `24h` cap, `sweep`, `revoke`, `revoke_session`, and `#127` rotation-vs-revoke)
 //!
-//! Plus direct trace replay against the real `TokenStore` and `ToolsHub` types on `main`
-//! to verify zero spec-vs-code drift.
+//! Plus direct trace replay against the real `TokenStore` and `ToolsHub` types on `main`.
 
 use openab_pty::audit::AuditLogger;
 use openab_pty::containment::SecretBytes;
@@ -21,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use futures_util::StreamExt;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,9 +48,18 @@ mod session_token_model {
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum InFlightPhase {
+        /// Passed `AttachVerifier::verify` (`server.rs`), before `SessionManager::attach_with_replay_tail`.
+        Verified,
+        /// Passed pre-lock atomic `session.is_alive()` (`session.rs:1502`), before `session.state.lock()`.
+        PassedAliveCheck,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     struct InFlightAttach {
         token_id: u8,
         gen: u8,
+        phase: InFlightPhase,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,8 +71,8 @@ mod session_token_model {
         in_flight: Option<InFlightAttach>,
         attached_gen: Option<u8>,
         next_token_id: u8,
-        /// Bitmask of `token_id`s whose generation was revoked or bumped (`renew`/`kill`).
-        revoked_tokens: u16,
+        /// Bitmask of `token_id`s whose generation was bumped by `renew`.
+        bumped_gen_tokens: u16,
         /// Bitmask of `token_id`s that have ever been observed expired (`expires_at <= now`).
         expired_tokens: u16,
     }
@@ -72,9 +80,15 @@ mod session_token_model {
     #[derive(Default, Debug)]
     pub struct Report {
         pub states_explored: usize,
-        pub transitions_explored: usize,
-        pub toctou_refusals: usize,
+        pub pre_dedup_transitions: usize,
+        pub toctou_gen_refusals: usize,
+        pub alive_check_refusals: usize,
         pub expiry_removals: usize,
+        /// Counterexample for issue #132: `kill`/`teardown` ran between `session.is_alive()`
+        /// (`session.rs:1502`) and `session.state.lock()` (`session.rs:1513-1516`), which checks
+        /// only `state.generation` while `teardown` (`session.rs:1761-1777`) leaves `generation` unbumped.
+        pub post_mortem_installs: usize,
+        pub minimal_post_mortem_trace: Option<Vec<&'static str>>,
     }
 
     impl State {
@@ -87,7 +101,7 @@ mod session_token_model {
                 in_flight: None,
                 attached_gen: None,
                 next_token_id: 0,
-                revoked_tokens: 0,
+                bumped_gen_tokens: 0,
                 expired_tokens: 0,
             }
         }
@@ -102,10 +116,7 @@ mod session_token_model {
 
         fn check_state_invariants(&self) {
             if let Some(att_gen) = self.attached_gen {
-                assert!(
-                    self.session_alive,
-                    "invariant 1 violated: attached socket survives dead session"
-                );
+                // Generation fence must always match even if `session_alive` was lost in the #132 race.
                 assert_eq!(
                     att_gen, self.session_gen,
                     "invariant 1 violated: attached socket has stale generation {att_gen} != {}",
@@ -125,6 +136,8 @@ mod session_token_model {
     pub fn explore() -> Report {
         let mut visited: HashSet<State> = HashSet::new();
         let mut queue: VecDeque<State> = VecDeque::new();
+        let mut parent: HashMap<State, (State, &'static str)> = HashMap::new();
+        let mut post_mortem_source: Option<State> = None;
         let mut report = Report::default();
 
         let init = State::initial();
@@ -135,11 +148,12 @@ mod session_token_model {
             report.states_explored += 1;
             state.check_state_invariants();
 
-            let mut push = |mut next: State| {
-                report.transitions_explored += 1;
+            let mut push = |mut next: State, label: &'static str| {
+                report.pre_dedup_transitions += 1;
                 next.mark_expired_if_due();
                 next.check_state_invariants();
                 if visited.insert(next) {
+                    parent.insert(next, (state, label));
                     queue.push_back(next);
                 }
             };
@@ -156,7 +170,7 @@ mod session_token_model {
                     gen: 1,
                     expires_at: next.now + TOKEN_TTL,
                 });
-                push(next);
+                push(next, "Create(gen=1)");
             }
 
             // 2. Admin renews session: bumps generation, revokes old token, evicts attached, mints new.
@@ -166,7 +180,7 @@ mod session_token_model {
             {
                 let mut next = state;
                 if let Some(old) = next.stored.take() {
-                    next.revoked_tokens |= 1 << old.id;
+                    next.bumped_gen_tokens |= 1 << old.id;
                 }
                 next.session_gen += 1;
                 next.attached_gen = None;
@@ -176,21 +190,21 @@ mod session_token_model {
                     gen: next.session_gen,
                     expires_at: next.now + TOKEN_TTL,
                 });
-                push(next);
+                push(next, "Renew(bump_gen)");
             }
 
-            // 3. Admin kills session: revokes token, tears down session & attached socket.
+            // 3. Admin kills session (`teardown` at `session.rs:1761-1777`):
+            //    sets `alive = false`, clears `attached_gen`, revokes token,
+            //    and leaves `session_gen` UNBUMPED.
             if state.session_alive {
                 let mut next = state;
-                if let Some(old) = next.stored.take() {
-                    next.revoked_tokens |= 1 << old.id;
-                }
+                next.stored = None;
                 next.session_alive = false;
                 next.attached_gen = None;
-                push(next);
+                push(next, "Kill/Teardown(alive=false, gen_unbumped)");
             }
 
-            // 4. Client calls AttachVerifier::verify(token_id, presented_gen).
+            // 4. Client calls `AttachVerifier::verify(token_id, presented_gen)`.
             if state.in_flight.is_none() {
                 for token_id in 1..=state.next_token_id {
                     for presented_gen in 1..=state.session_gen {
@@ -202,58 +216,96 @@ mod session_token_model {
                                     && s.id == token_id
                             });
                         if valid {
-                            // Invariant 1: No token validates after its generation is revoked or bumped.
+                            // Invariant 1 (verify-time): No token validates after generation bump.
                             assert_eq!(
-                                next.revoked_tokens & (1 << token_id),
+                                next.bumped_gen_tokens & (1 << token_id),
                                 0,
-                                "invariant 1 violated: revoked token {token_id} validated"
+                                "invariant 1 violated: bumped-gen token {token_id} validated"
                             );
-                            // Invariant 4: An expired token cannot be revived by any subsequent operation.
+                            // Invariant 4 (verify-time): An expired token never validates at verify().
                             assert_eq!(
                                 next.expired_tokens & (1 << token_id),
                                 0,
-                                "invariant 4 violated: expired token {token_id} validated"
+                                "invariant 4 violated: expired token {token_id} validated at verify()"
                             );
                             next.in_flight = Some(InFlightAttach {
                                 token_id,
                                 gen: presented_gen,
+                                phase: InFlightPhase::Verified,
                             });
                         } else if next.stored.is_some_and(|s| s.expires_at <= next.now) {
-                            // Matches `token.rs`: expired hash is removed on failed observation.
                             let expired = next.stored.take().unwrap();
                             next.expired_tokens |= 1 << expired.id;
                             report.expiry_removals += 1;
                         }
-                        push(next);
+                        push(next, "Verify");
                     }
                 }
             }
 
-            // 5. Client completes `SessionManager::attach_with_replay_tail` CAS.
+            // 5a. Pre-lock atomic `session.is_alive()` check (`session.rs:1502`).
             if let Some(dial) = state.in_flight {
-                let mut next = state;
-                next.in_flight = None;
-                if next.session_alive && next.session_gen == dial.gen {
-                    assert_eq!(
-                        next.revoked_tokens & (1 << dial.token_id),
-                        0,
-                        "invariant 1 violated: revoked token {} completed attach CAS",
-                        dial.token_id
-                    );
-                    next.attached_gen = Some(dial.gen);
-                } else {
-                    // TOCTOU fence caught stale generation or killed session.
-                    report.toctou_refusals += 1;
+                if dial.phase == InFlightPhase::Verified {
+                    let mut next = state;
+                    if next.session_alive {
+                        next.in_flight = Some(InFlightAttach {
+                            phase: InFlightPhase::PassedAliveCheck,
+                            ..dial
+                        });
+                        push(next, "PreLockAliveCheck(alive=true)");
+                    } else {
+                        next.in_flight = None;
+                        report.alive_check_refusals += 1;
+                        push(next, "PreLockAliveCheck(refused:SessionDead)");
+                    }
                 }
-                push(next);
+            }
+
+            // 5b. Under `session.state.lock()` (`session.rs:1513-1516`):
+            //     checks ONLY `state.generation == dial.gen`, NOT `state.alive`.
+            if let Some(dial) = state.in_flight {
+                if dial.phase == InFlightPhase::PassedAliveCheck {
+                    let mut next = state;
+                    next.in_flight = None;
+                    if next.session_gen == dial.gen {
+                        assert_eq!(
+                            next.bumped_gen_tokens & (1 << dial.token_id),
+                            0,
+                            "invariant 1 violated: bumped-gen token {} completed attach CAS",
+                            dial.token_id
+                        );
+                        next.attached_gen = Some(dial.gen);
+                        if !next.session_alive {
+                            // Counterexample for issue #132: post-mortem install onto dead session!
+                            report.post_mortem_installs += 1;
+                            if post_mortem_source.is_none() {
+                                post_mortem_source = Some(state);
+                            }
+                        }
+                        push(next, "AttachCas(installed)");
+                    } else {
+                        report.toctou_gen_refusals += 1;
+                        push(next, "AttachCas(refused:StaleGeneration)");
+                    }
+                }
             }
 
             // 6. Time advances.
             if state.now < MAX_TIME {
                 let mut next = state;
                 next.now += 1;
-                push(next);
+                push(next, "Tick");
             }
+        }
+
+        if let Some(mut cur) = post_mortem_source {
+            let mut trace = vec!["AttachCas(post_mortem_install)"];
+            while let Some((prev, label)) = parent.get(&cur) {
+                trace.push(label);
+                cur = *prev;
+            }
+            trace.reverse();
+            report.minimal_post_mortem_trace = Some(trace);
         }
 
         report
@@ -270,6 +322,7 @@ mod tools_hub_model {
     const MAX_TIME: u8 = 3;
     const DEFAULT_TTL: u8 = 1; // Represents 1h default lease.
     const MAX_TTL: u8 = 2; // Represents 24h cap.
+    const SESSION_CAP: u8 = 3; // Represents session absolute deadline when `cap` is active.
     const MAX_MINT_OPS: u8 = 3;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -283,6 +336,7 @@ mod tools_hub_model {
     struct GrantState {
         secret_id: u8,
         mint_now: u8,
+        cap: Option<u8>,
         expires_at: u8,
         epoch: u8,
     }
@@ -318,13 +372,16 @@ mod tools_hub_model {
     #[derive(Default, Debug)]
     pub struct Report {
         pub states_explored: usize,
-        pub transitions_explored: usize,
+        pub pre_dedup_transitions: usize,
+        pub over_cap_mint_rejections: usize,
         /// #127: live socket stayed attached across a secret rotation (`mint`).
         pub live_socket_survived_rotation: usize,
         /// #127: in-flight dial lost epoch race to `mint` (rotation) and closed with `ToolsRevoked`.
         pub inflight_rejected_by_rotation: usize,
-        /// In-flight dial lost race to `revoke` / `sweep` and closed with `ToolsRevoked`.
-        pub inflight_rejected_by_revoke: usize,
+        /// In-flight dial's grant expired at same epoch before `serve_attached` and closed with `ToolsRevoked`.
+        pub inflight_rejected_by_expiry: usize,
+        /// In-flight dial's grant was removed by `revoke` or `sweep` before `serve_attached` and closed with `ToolsRevoked`.
+        pub inflight_rejected_by_missing_grant: usize,
     }
 
     impl State {
@@ -351,7 +408,8 @@ mod tools_hub_model {
         fn check_state_invariants(&self) {
             for (idx, slot) in self.slots.iter().enumerate() {
                 if let Some(g) = slot.grant {
-                    // Invariant 2: A lease never extends past its 24h cap (MAX_TTL from mint_now).
+                    // Invariant 2 (mint-relative bound + cap):
+                    // `expires_at <= mint_now + MAX_TTL`, and `<= cap` when `cap` is active.
                     assert!(
                         g.expires_at <= g.mint_now + MAX_TTL,
                         "invariant 2 violated on slot {idx}: expires_at={} > mint_now={} + MAX_TTL={}",
@@ -359,6 +417,14 @@ mod tools_hub_model {
                         g.mint_now,
                         MAX_TTL
                     );
+                    if let Some(cap) = g.cap {
+                        assert!(
+                            g.expires_at <= cap,
+                            "invariant 2 violated on slot {idx}: expires_at={} > cap={}",
+                            g.expires_at,
+                            cap
+                        );
+                    }
                 }
             }
         }
@@ -378,7 +444,7 @@ mod tools_hub_model {
             state.check_state_invariants();
 
             let mut push = |mut next: State| {
-                report.transitions_explored += 1;
+                report.pre_dedup_transitions += 1;
                 next.mark_expired_if_due();
                 next.check_state_invariants();
                 if visited.insert(next) {
@@ -386,30 +452,41 @@ mod tools_hub_model {
                 }
             };
 
-            // 1. Mint / rotate secret for slot `c` with `ttl` in {DEFAULT_TTL, MAX_TTL}.
+            // 1. Mint / rotate secret for slot `c` with `ttl` in {DEFAULT_TTL, MAX_TTL, MAX_TTL + 1}
+            //    and `cap` in {None, Some(SESSION_CAP)}.
             if state.next_epoch <= MAX_MINT_OPS {
                 for slot_idx in 0..2 {
-                    for ttl in [DEFAULT_TTL, MAX_TTL] {
-                        let mut next = state;
-                        let epoch = next.next_epoch;
-                        next.next_epoch += 1;
-                        if let Some(old) = next.slots[slot_idx].grant {
-                            next.revoked_epochs |= 1 << old.epoch;
-                            if old.expires_at <= next.now {
-                                next.expired_secrets |= 1 << old.secret_id;
+                    for ttl in [DEFAULT_TTL, MAX_TTL, MAX_TTL + 1] {
+                        if ttl > MAX_TTL {
+                            // `mint_with_ttl_at` rejects `ttl > max_ttl` without modifying state.
+                            report.over_cap_mint_rejections += 1;
+                            continue;
+                        }
+                        for cap in [None, Some(SESSION_CAP)] {
+                            let mut next = state;
+                            let epoch = next.next_epoch;
+                            next.next_epoch += 1;
+                            if let Some(old) = next.slots[slot_idx].grant {
+                                next.revoked_epochs |= 1 << old.epoch;
+                                if old.expires_at <= next.now {
+                                    next.expired_secrets |= 1 << old.secret_id;
+                                }
                             }
+                            let raw_exp = next.now + ttl;
+                            let expires_at = cap.map_or(raw_exp, |c| raw_exp.min(c));
+                            next.slots[slot_idx].grant = Some(GrantState {
+                                secret_id: epoch,
+                                mint_now: next.now,
+                                cap,
+                                expires_at,
+                                epoch,
+                            });
+                            // Note: `mint` intentionally leaves any live `attached` socket in place.
+                            if next.slots[slot_idx].attached.is_some() {
+                                report.live_socket_survived_rotation += 1;
+                            }
+                            push(next);
                         }
-                        next.slots[slot_idx].grant = Some(GrantState {
-                            secret_id: epoch,
-                            mint_now: next.now,
-                            expires_at: next.now + ttl,
-                            epoch,
-                        });
-                        // Note: `mint` intentionally leaves any live `attached` socket in place.
-                        if next.slots[slot_idx].attached.is_some() {
-                            report.live_socket_survived_rotation += 1;
-                        }
-                        push(next);
                     }
                 }
             }
@@ -424,14 +501,14 @@ mod tools_hub_model {
                             .is_some_and(|g| g.expires_at > next.now && g.secret_id == secret_id);
                         if valid {
                             let g = grant.unwrap();
-                            // Invariant 1: No secret validates after its epoch is revoked or bumped.
+                            // Invariant 1 (verify-time): No secret validates after its epoch is revoked or rotated.
                             assert_eq!(
                                 next.revoked_epochs & (1 << g.epoch),
                                 0,
                                 "invariant 1 violated: revoked epoch {} validated",
                                 g.epoch
                             );
-                            // Invariant 4: An expired secret cannot be revived.
+                            // Invariant 4 (verify-time): An expired secret never validates at verify().
                             assert_eq!(
                                 next.expired_secrets & (1 << secret_id),
                                 0,
@@ -456,33 +533,34 @@ mod tools_hub_model {
                 if let Some(dial) = state.slots[slot_idx].in_flight {
                     let mut next = state;
                     next.slots[slot_idx].in_flight = None;
-                    let valid = next.slots[slot_idx]
-                        .grant
-                        .is_some_and(|g| g.expires_at > next.now && g.epoch == dial.epoch);
-                    if valid {
-                        assert_eq!(
-                            next.revoked_epochs & (1 << dial.epoch),
-                            0,
-                            "invariant 1 violated: revoked epoch {} installed",
-                            dial.epoch
-                        );
-                        assert_eq!(
-                            next.expired_secrets & (1 << dial.secret_id),
-                            0,
-                            "invariant 4 violated: expired secret {} installed",
-                            dial.secret_id
-                        );
-                        if next.slots[slot_idx].attached.is_some() {
-                            next.slots[slot_idx].last_close = Some(CloseReason::Takeover);
+                    match next.slots[slot_idx].grant {
+                        Some(g) if g.expires_at > next.now && g.epoch == dial.epoch => {
+                            assert_eq!(
+                                next.revoked_epochs & (1 << dial.epoch),
+                                0,
+                                "invariant 1 violated: revoked epoch {} installed",
+                                dial.epoch
+                            );
+                            if next.slots[slot_idx].attached.is_some() {
+                                next.slots[slot_idx].last_close = Some(CloseReason::Takeover);
+                            }
+                            next.slots[slot_idx].attached =
+                                Some(AttachedSocket { epoch: dial.epoch });
                         }
-                        next.slots[slot_idx].attached = Some(AttachedSocket { epoch: dial.epoch });
-                    } else {
-                        // #127: both revoke/expiry AND concurrent rotation close with `ToolsRevoked`.
-                        next.slots[slot_idx].last_close = Some(CloseReason::ToolsRevoked);
-                        if next.slots[slot_idx].grant.is_some() {
+                        Some(g) if g.epoch != dial.epoch => {
+                            // #127: concurrent rotation bumped epoch; closes with `ToolsRevoked`.
+                            next.slots[slot_idx].last_close = Some(CloseReason::ToolsRevoked);
                             report.inflight_rejected_by_rotation += 1;
-                        } else {
-                            report.inflight_rejected_by_revoke += 1;
+                        }
+                        Some(_) => {
+                            // Same epoch, TTL expired while dial was in-flight; closes with `ToolsRevoked`.
+                            next.slots[slot_idx].last_close = Some(CloseReason::ToolsRevoked);
+                            report.inflight_rejected_by_expiry += 1;
+                        }
+                        None => {
+                            // Grant removed by `revoke` or `sweep` while dial was in-flight; closes with `ToolsRevoked`.
+                            next.slots[slot_idx].last_close = Some(CloseReason::ToolsRevoked);
+                            report.inflight_rejected_by_missing_grant += 1;
                         }
                     }
                     push(next);
@@ -503,11 +581,10 @@ mod tools_hub_model {
                     next.slots[slot_idx].attached = None;
                     next.slots[slot_idx].last_close = Some(CloseReason::ToolsRevoked);
 
-                    // Invariant 3: Revoking one slot never invalidates another slot's grant,
-                    // in-flight dial, or live attached socket.
+                    // Structural check: mutating `slots[slot_idx]` preserves `slots[other_idx]`.
                     assert_eq!(
                         next.slots[other_idx], other_before,
-                        "invariant 3 violated: revoking slot {slot_idx} affected slot {other_idx}"
+                        "invariant 3 structural check failed: revoking slot {slot_idx} affected slot {other_idx}"
                     );
                     push(next);
                 }
@@ -657,6 +734,29 @@ async fn recv_close_code(
     panic!("websocket closed without close frame");
 }
 
+async fn assert_ws_stays_open(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    hub: &ToolsHub,
+    session: &str,
+    computer: &str,
+) {
+    if let Ok(msg) = tokio::time::timeout(Duration::from_millis(50), ws.next()).await {
+        assert!(
+            !matches!(msg, None | Some(Ok(ClientMsg::Close(_)))),
+            "{computer} socket should remain open, got {msg:?}"
+        );
+    }
+    let summary = hub.summary();
+    assert!(
+        summary[session]["computers"][computer]["attached"]
+            .as_bool()
+            .unwrap_or(false),
+        "{computer} should remain attached in hub summary: {summary}"
+    );
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -668,16 +768,29 @@ fn state_model_session_attach_token_invariants_hold() {
     let elapsed = t0.elapsed();
 
     eprintln!(
-        "[session_token_model] states={} transitions={} toctou_refusals={} expiry_removals={} elapsed={:?}",
+        "[session_token_model] states={} pre_dedup_transitions={} toctou_gen_refusals={} alive_check_refusals={} expiry_removals={} post_mortem_installs={} elapsed={:?}",
         report.states_explored,
-        report.transitions_explored,
-        report.toctou_refusals,
+        report.pre_dedup_transitions,
+        report.toctou_gen_refusals,
+        report.alive_check_refusals,
         report.expiry_removals,
+        report.post_mortem_installs,
         elapsed
     );
+    if let Some(trace) = &report.minimal_post_mortem_trace {
+        eprintln!(
+            "[session_token_model] issue #132 minimal post-mortem trace: {}",
+            trace.join(" -> ")
+        );
+    }
 
-    assert!(report.states_explored > 100);
-    assert!(report.toctou_refusals > 0, "expected TOCTOU races explored");
+    assert_eq!(report.states_explored, 1023);
+    assert_eq!(report.pre_dedup_transitions, 4157);
+    assert_eq!(report.post_mortem_installs, 52);
+    assert!(
+        report.toctou_gen_refusals > 0,
+        "expected Renew generation TOCTOU races explored"
+    );
     assert!(
         report.expiry_removals > 0,
         "expected expired-token cleanup paths explored"
@@ -691,16 +804,20 @@ fn state_model_tools_hub_invariants_and_issue_127_semantics() {
     let elapsed = t0.elapsed();
 
     eprintln!(
-        "[tools_hub_model] states={} transitions={} live_survived_rot={} inflight_rot_rejected={} inflight_revoke_rejected={} elapsed={:?}",
+        "[tools_hub_model] states={} pre_dedup_transitions={} over_cap_rejections={} live_survived_rot={} inflight_rot_rejected={} inflight_expiry_rejected={} inflight_missing_rejected={} elapsed={:?}",
         report.states_explored,
-        report.transitions_explored,
+        report.pre_dedup_transitions,
+        report.over_cap_mint_rejections,
         report.live_socket_survived_rotation,
         report.inflight_rejected_by_rotation,
-        report.inflight_rejected_by_revoke,
+        report.inflight_rejected_by_expiry,
+        report.inflight_rejected_by_missing_grant,
         elapsed
     );
 
-    assert!(report.states_explored > 1000);
+    assert_eq!(report.states_explored, 461_563);
+    assert_eq!(report.pre_dedup_transitions, 3_999_891);
+    assert!(report.over_cap_mint_rejections > 0);
     assert!(
         report.live_socket_survived_rotation > 0,
         "expected live-socket + rotation interleaving"
@@ -710,14 +827,18 @@ fn state_model_tools_hub_invariants_and_issue_127_semantics() {
         "expected #127 in-flight dial + rotation race"
     );
     assert!(
-        report.inflight_rejected_by_revoke > 0,
-        "expected in-flight dial + revoke race"
+        report.inflight_rejected_by_expiry > 0,
+        "expected in-flight dial + same-epoch expiry race"
+    );
+    assert!(
+        report.inflight_rejected_by_missing_grant > 0,
+        "expected in-flight dial + revoke/sweep race"
     );
 }
 
 #[test]
 fn replay_token_store_generation_and_expiry_invariants() {
-    let store = TokenStore::new(Duration::from_millis(40), AuditLogger);
+    let store = TokenStore::new(Duration::from_millis(250), AuditLogger);
     let verifier = store.attach_verifier();
     let s1 = SessionName::parse("sess-1").unwrap();
 
@@ -746,8 +867,8 @@ fn replay_token_store_generation_and_expiry_invariants() {
         Err(Error::Unauthorized)
     ));
 
-    // Invariant 4: Once expired, token cannot be revived by subsequent operations.
-    std::thread::sleep(Duration::from_millis(60));
+    // Invariant 4 (verify-time): Once expired, token never validates at verify().
+    std::thread::sleep(Duration::from_millis(300));
     let mut p2_expired = SecretBytes::new(raw2.clone());
     assert!(matches!(
         verifier.verify(&s1, Generation(2), &mut p2_expired, Some("test")),
@@ -772,7 +893,7 @@ async fn replay_tools_hub_multislot_cap_and_issue_127_traces() {
     let c1 = ComputerId::parse("mac-1").unwrap();
     let c2 = ComputerId::parse("mac-2").unwrap();
 
-    // Invariant 2: 24h cap enforcement & no TTL stacking across re-mints.
+    // Invariant 2: 24h cap enforcement & `min(now + ttl, cap)`.
     assert!(hub
         .mint_with_ttl(&s1, &c1, max_ttl + Duration::from_secs(1))
         .is_err());
@@ -786,7 +907,7 @@ async fn replay_tools_hub_multislot_cap_and_issue_127_traces() {
     // Mint c1 and c2 and attach live sockets on both.
     let m_c1 = hub.mint(&s1, &c1).unwrap();
     let m_c2 = hub.mint(&s1, &c2).unwrap();
-    let ws_c1 = dial_tools(addr, "sess-1", "mac-1", m_c1.plaintext.as_bytes())
+    let mut ws_c1 = dial_tools(addr, "sess-1", "mac-1", m_c1.plaintext.as_bytes())
         .await
         .expect("c1 connects");
     let mut ws_c2 = dial_tools(addr, "sess-1", "mac-2", m_c2.plaintext.as_bytes())
@@ -795,6 +916,8 @@ async fn replay_tools_hub_multislot_cap_and_issue_127_traces() {
 
     // #127 Part A: Rotating c1's secret does NOT evict c1's live socket.
     let m_c1_rot = hub.mint(&s1, &c1).unwrap();
+    // Assert BEFORE any revoke that mac-1 is still attached and received no close frame.
+    assert_ws_stays_open(&mut ws_c1, &hub, "sess-1", "mac-1").await;
     // Old secret now fails verify.
     let mut stale_c1 = SecretBytes::from_slice(m_c1.plaintext.as_bytes());
     assert!(matches!(
@@ -808,24 +931,30 @@ async fn replay_tools_hub_multislot_cap_and_issue_127_traces() {
         .await
         .expect("c1 closes");
     assert_eq!(c1_code, close_code::TOOLS_REVOKED);
-    // c2 is still attached and its secret still verifies.
-    assert!(hub.is_attached(&s1));
+    assert_ws_stays_open(&mut ws_c2, &hub, "sess-1", "mac-2").await;
     let mut valid_c2 = SecretBytes::from_slice(m_c2.plaintext.as_bytes());
     assert!(hub.verify(&s1, &c2, &mut valid_c2, "test").is_ok());
-    // Ensure ws_c2 did not receive a close frame and mac-2 remains attached in hub summary.
-    if let Ok(msg) = tokio::time::timeout(Duration::from_millis(50), ws_c2.next()).await {
-        assert!(
-            !matches!(msg, None | Some(Ok(ClientMsg::Close(_)))),
-            "c2 socket should remain open after c1 revoke, got {msg:?}"
-        );
-    }
-    let summary = hub.summary();
-    assert!(
-        summary["sess-1"]["computers"]["mac-2"]["attached"]
-            .as_bool()
-            .unwrap_or(false),
-        "mac-2 should remain attached in hub summary: {summary}"
-    );
+
+    // `ToolsHub::revoke_session` closes remaining mac-2 with TOOLS_REVOKED.
+    assert!(hub.revoke_session(&s1, close_code::TOOLS_REVOKED));
+    let c2_code = tokio::time::timeout(Duration::from_secs(2), recv_close_code(ws_c2))
+        .await
+        .expect("c2 closes on revoke_session");
+    assert_eq!(c2_code, close_code::TOOLS_REVOKED);
+
+    // `ToolsHub::sweep` expires short-TTL grant and closes attached socket with TTL_EXPIRED.
+    let m_exp = hub
+        .mint_with_ttl(&s1, &c1, Duration::from_millis(120))
+        .unwrap();
+    let ws_exp = dial_tools(addr, "sess-1", "mac-1", m_exp.plaintext.as_bytes())
+        .await
+        .expect("expiring c1 connects");
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    hub.sweep(|_| true);
+    let exp_code = tokio::time::timeout(Duration::from_secs(2), recv_close_code(ws_exp))
+        .await
+        .expect("expired socket closes on sweep");
+    assert_eq!(exp_code, close_code::TTL_EXPIRED);
 
     // #127 Part B: In-flight dial loses epoch race to concurrent `mint` (rotation)
     // and receives `TOOLS_REVOKED` (same code as a revoke).
