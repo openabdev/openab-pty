@@ -332,6 +332,8 @@ impl CallError {
 ///
 /// Held by the server state. The admin routes mint and revoke; the attach route
 /// verifies and installs sockets; the loopback route calls; the ticker sweeps.
+///
+/// Lock order when multiple maps are held together: `grants` -> `attached`.
 pub struct ToolsHub {
     grants: Mutex<HashMap<SlotKey, Grant>>,
     /// Random per-session path component for the loopback endpoint. Created

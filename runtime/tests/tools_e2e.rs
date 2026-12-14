@@ -2058,15 +2058,17 @@ async fn revoke_during_post_verify_window_prevents_slot_install_and_serving() {
         .await;
     assert_eq!(status, 204);
 
-    // Release the upgrade; serve_attached must reject installation with TOOLS_REVOKED.
+    // Release the upgrade; serve_attached must reject installation with TOOLS_REVOKED (4010).
     let _ = release_tx.send(());
-    if let Ok(handle) = mac_b_dial.await.unwrap() {
-        let code = tokio::time::timeout(IO_TIMEOUT, handle)
-            .await
-            .expect("revoked socket closes")
-            .unwrap();
-        assert_eq!(code, close_code::TOOLS_REVOKED);
-    }
+    let handle = mac_b_dial
+        .await
+        .unwrap()
+        .expect("upgrade completes and closes with TOOLS_REVOKED");
+    let code = tokio::time::timeout(IO_TIMEOUT, handle)
+        .await
+        .expect("revoked socket closes")
+        .unwrap();
+    assert_eq!(code, close_code::TOOLS_REVOKED);
 
     // mac-b must never appear in tools/list and must serve no calls; mac-a is unaffected.
     let (_, list) = mcp_post(&url, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
@@ -2517,5 +2519,67 @@ async fn redial_hint_returned_when_only_named_slot_holds_grant() {
     assert_eq!(sc["grant_pending"], json!(true));
     assert_eq!(sc["hint"], json!(openab_pty::tools::REDIAL_HINT));
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "binds sockets and spawns a PTY child"]
+async fn delete_all_and_computer_id_returns_400_without_revoking_either_slot() {
+    let h = Harness::start(Duration::from_secs(60)).await;
+    let token = h.create("mutexcl").await;
+    let url = h.shell_tools_url("mutexcl", &token).await;
+
+    let secret_def = h.mint_tools("mutexcl").await;
+    let secret_a = h.mint_tools_for("mutexcl", "mac-a").await;
+    let mac_def = fake_mac_url(
+        format!("ws://{}/tools/attach/mutexcl", h.addr),
+        &secret_def,
+        "def",
+        false,
+    )
+    .await
+    .expect("default attach");
+    let mac_a = fake_mac_for(h.addr, "mutexcl", "mac-a", &secret_a, "alpha")
+        .await
+        .expect("mac-a attach");
+
+    let (status, body) = h
+        .admin(
+            "DELETE",
+            "/admin/sessions/mutexcl/tools-attach?all=true&computer_id=mac-a",
+            None,
+        )
+        .await;
+    assert_eq!(status, 400, "expected 400 Bad Request, got {body}");
+
+    // Neither slot's grant or socket was revoked.
+    let (_, res_def) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sys_info","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(
+        res_def["result"]["content"][0]["text"],
+        json!("fake mac def")
+    );
+
+    let (_, res_a) = mcp_post(
+        &url,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mac-a__sys_info","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(
+        res_a["result"]["content"][0]["text"],
+        json!("fake mac alpha")
+    );
+
+    h.admin(
+        "DELETE",
+        "/admin/sessions/mutexcl/tools-attach?all=true",
+        None,
+    )
+    .await;
+    assert_eq!(mac_def.await.unwrap(), close_code::TOOLS_REVOKED);
+    assert_eq!(mac_a.await.unwrap(), close_code::TOOLS_REVOKED);
     h.shutdown().await;
 }

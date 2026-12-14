@@ -2480,4 +2480,12 @@ mod tests {
             StatusCode::INTERNAL_SERVER_ERROR
         );
     }
+
+    #[test]
+    fn retry_after_secs_rounds_up_fractional_seconds() {
+        assert_eq!(retry_after_secs(Duration::ZERO), "1");
+        assert_eq!(retry_after_secs(Duration::from_millis(1)), "1");
+        assert_eq!(retry_after_secs(Duration::from_millis(4001)), "5");
+        assert_eq!(retry_after_secs(Duration::from_secs(5)), "5");
+    }
 }
