@@ -40,7 +40,7 @@ use crate::session::{
 };
 use crate::token::AttachVerifier;
 use crate::tools::{self, ToolsHub};
-use crate::{Error, SessionName};
+use crate::{ComputerId, Error, SessionName};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -578,10 +578,15 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/sessions/{session}/tools-attach",
             post(admin_tools_mint).delete(admin_tools_revoke),
         )
+        .route(
+            "/admin/sessions/{session}/tools-attach/{computer}",
+            delete(admin_tools_revoke_computer),
+        )
         .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES));
     Router::new()
         .route("/pty/{session}", get(attach))
-        .route("/tools/attach/{session}", get(tools_attach))
+        .route("/tools/attach/{session}", get(tools_attach_legacy))
+        .route("/tools/attach/{session}/{computer}", get(tools_attach))
         .merge(admin)
         .with_state(state)
 }
@@ -633,7 +638,7 @@ async fn attach(
         AbuseMetrics::bump(&state.abuse.upgrade_bans);
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            [("retry-after", retry_after.as_secs().max(1).to_string())],
+            [("retry-after", retry_after_secs(retry_after))],
         )
             .into_response();
     }
@@ -722,6 +727,7 @@ fn attach_failure_close_code(error: &Error) -> u16 {
         | Error::Config(_)
         | Error::Other(_)
         | Error::InvalidSessionName(_)
+        | Error::InvalidComputerId(_)
         | Error::AlreadyExists(_) => close_code::INTERNAL_ERROR,
     }
 }
@@ -1042,7 +1048,9 @@ fn credential_response(mut credential: crate::session::SessionCredential) -> Res
 
 fn error_response(error: &Error) -> Response {
     let (status, message) = match error {
-        Error::InvalidSessionName(_) => (StatusCode::BAD_REQUEST, error.to_string()),
+        Error::InvalidSessionName(_) | Error::InvalidComputerId(_) => {
+            (StatusCode::BAD_REQUEST, error.to_string())
+        }
         Error::NotFound(_) => (StatusCode::NOT_FOUND, error.to_string()),
         Error::AlreadyExists(_) => (StatusCode::CONFLICT, error.to_string()),
         Error::SessionDead(_) => (StatusCode::CONFLICT, error.to_string()),
@@ -1384,13 +1392,61 @@ async fn admin_kill(
 // Tools: reverse attach (inbound WS from a Mac) and the loopback MCP surface
 // ---------------------------------------------------------------------------
 
-/// `GET /tools/attach/{session}` — a Mac dials in with the secret minted by
-/// `POST /admin/sessions/{session}/tools-attach`. Same bearer transport and the
-/// same indistinguishable-401 discipline as `/pty/{session}`.
-async fn tools_attach(
+/// `GET /tools/attach/{session}` — legacy single-computer attach route,
+/// mapped to the default computer slot.
+async fn tools_attach_legacy(
     State(state): State<Arc<AppState>>,
     Path(session): Path<String>,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    tools_attach_inner(
+        state,
+        session,
+        ComputerId::default_slot(),
+        peer,
+        headers,
+        upgrade,
+    )
+    .await
+}
+
+/// `GET /tools/attach/{session}/{computer}` — a Mac dials in with the secret
+/// minted by `POST /admin/sessions/{session}/tools-attach`. Same bearer
+/// transport and the same indistinguishable-401 discipline as `/pty/{session}`.
+async fn tools_attach(
+    State(state): State<Arc<AppState>>,
+    Path((session, computer)): Path<(String, String)>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Ok(computer_id) = ComputerId::parse(&computer) else {
+        // Keep the indistinguishable-401 discipline (and failure limiter) on invalid paths.
+        let source = peer.ip();
+        if let Err(retry_after) = state.upgrades.check(source) {
+            AbuseMetrics::bump(&state.abuse.upgrade_bans);
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", retry_after_secs(retry_after))],
+            )
+                .into_response();
+        }
+        AbuseMetrics::bump(&state.abuse.upgrade_failures);
+        if state.upgrades.record_failure(source) {
+            AbuseMetrics::bump(&state.abuse.upgrade_bans);
+        }
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    tools_attach_inner(state, session, computer_id, peer, headers, upgrade).await
+}
+
+async fn tools_attach_inner(
+    state: Arc<AppState>,
+    session: String,
+    computer_id: ComputerId,
+    peer: SocketAddr,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -1399,7 +1455,7 @@ async fn tools_attach(
         AbuseMetrics::bump(&state.abuse.upgrade_bans);
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            [("retry-after", retry_after.as_secs().max(1).to_string())],
+            [("retry-after", retry_after_secs(retry_after))],
         )
             .into_response();
     }
@@ -1437,20 +1493,29 @@ async fn tools_attach(
     }
     let mut presented = SecretBytes::from_slice(token.as_bytes());
     let peer_label = peer.to_string();
-    if state
+    let Ok(grant_epoch) = state
         .tools
-        .verify(&name, &mut presented, &peer_label)
-        .is_err()
-    {
+        .verify(&name, &computer_id, &mut presented, &peer_label)
+    else {
         return rejected(&state);
-    }
+    };
+    state.tools.wait_post_verify_gate().await;
     state.upgrades.on_success(source);
+    if let Err(retry_after) = state.tools.check_attach_rate(&name, &computer_id) {
+        AbuseMetrics::bump(&state.abuse.upgrade_bans);
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", retry_after_secs(retry_after))],
+        )
+            .into_response();
+    }
     let hub = state.tools.clone();
     upgrade
         .max_message_size(tools::MAX_MAC_FRAME_BYTES)
         .max_frame_size(tools::MAX_MAC_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            hub.serve_attached(name, socket, peer_label).await;
+            hub.serve_attached(name, computer_id, grant_epoch, socket, peer_label)
+                .await;
         })
 }
 
@@ -1485,10 +1550,14 @@ struct ToolsMintRequest {
     /// Optional lease requested by Connect/Remote. Missing stays one hour;
     /// zero or above the operator ceiling is a 400, never silently capped.
     ttl_secs: Option<u64>,
+    /// Optional computer identity for multi-slot attach. When omitted, defaults
+    /// to the legacy single-computer slot.
+    computer_id: Option<String>,
 }
 /// `POST /admin/sessions/{session}/tools-attach` — mint the secret a Mac will
-/// present on `/tools/attach/{session}`. Returned once; the runtime keeps the
-/// hash. Minting again rotates the secret and leaves a live attach in place.
+/// present on `/tools/attach/{session}/{computer}` (or legacy `/tools/attach/{session}`).
+/// Returned once; the runtime keeps the hash. Minting again rotates the secret
+/// and leaves a live attach in place.
 async fn admin_tools_mint(
     State(state): State<Arc<AppState>>,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
@@ -1513,9 +1582,18 @@ async fn admin_tools_mint(
         )
             .into_response();
     }
+    let body = request.map(|Json(body)| body).unwrap_or_default();
+    let explicit_computer = body.computer_id.is_some();
+    let computer = match body.computer_id {
+        Some(raw) => match ComputerId::parse(&raw) {
+            Ok(c) => c,
+            Err(error) => return error_response(&error),
+        },
+        None => ComputerId::default_slot(),
+    };
     let max_ttl = state.tools.max_ttl();
-    let ttl = request
-        .and_then(|Json(body)| body.ttl_secs)
+    let ttl = body
+        .ttl_secs
         .map(Duration::from_secs)
         .unwrap_or_else(|| tools::DEFAULT_TOOLS_ATTACH_TTL.min(max_ttl));
     // The strict rule (exact minimum with the session's remaining lifetime,
@@ -1563,14 +1641,23 @@ async fn admin_tools_mint(
         )
             .into_response();
     }
-    match state.tools.mint_with_ttl_at(&name, ttl, now, deadline) {
+    match state
+        .tools
+        .mint_with_ttl_at(&name, &computer, ttl, now, deadline)
+    {
         Ok(mut minted) => {
             let secret = String::from_utf8_lossy(minted.plaintext.as_bytes()).into_owned();
             minted.plaintext.zeroize();
+            let attach_path = if explicit_computer {
+                format!("/tools/attach/{}/{}", name.as_str(), computer.as_str())
+            } else {
+                format!("/tools/attach/{}", name.as_str())
+            };
             (
                 StatusCode::CREATED,
                 Json(json!({
                     "session": name.as_str(),
+                    "computer_id": computer.as_str(),
                     "secret": secret,
                     "verifier": minted.verifier,
                     "expires_in_secs": minted
@@ -1578,7 +1665,7 @@ async fn admin_tools_mint(
                         .saturating_duration_since(if raised { now } else { Instant::now() })
                         .as_secs(),
                     "ttl_secs": ttl.as_secs(),
-                    "attach": format!("/tools/attach/{}", name.as_str()),
+                    "attach": attach_path,
                 })),
             )
                 .into_response()
@@ -1587,13 +1674,30 @@ async fn admin_tools_mint(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ToolsRevokeParams {
+    computer_id: Option<String>,
+    all: Option<bool>,
+}
+
+fn retry_after_secs(d: Duration) -> String {
+    let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+    secs.max(1).to_string()
+}
+
 /// `DELETE /admin/sessions/{session}/tools-attach` — drop the grant and close
-/// any attached Mac with `TOOLS_REVOKED`. 204 either way once the name parses:
-/// revoking nothing is not an error the caller can act on.
+/// any attached Mac with `TOOLS_REVOKED`.
+///
+/// - `?all=true` revokes every slot for the session.
+/// - `?computer_id=...` revokes only that computer's slot (compat shim; prefer
+///   `DELETE /admin/sessions/{session}/tools-attach/{computer}`).
+/// - No selector preserves legacy single-computer semantics and revokes ONLY
+///   the `default` slot.
 async fn admin_tools_revoke(
     State(state): State<Arc<AppState>>,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     Path(session): Path<String>,
+    Query(query): Query<ToolsRevokeParams>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(failure) = admin_gate(&state, &headers, &peer) {
@@ -1603,7 +1707,59 @@ async fn admin_tools_revoke(
         Ok(name) => name,
         Err(error) => return error_response(&error),
     };
-    state.tools.revoke(&name, close_code::TOOLS_REVOKED);
+    if query.all == Some(true) {
+        if query.computer_id.is_some() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "cannot combine all=true with computer_id" })),
+            )
+                .into_response();
+        }
+        state.tools.revoke_session(&name, close_code::TOOLS_REVOKED);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    match query.computer_id {
+        Some(raw) => match ComputerId::parse(&raw) {
+            Ok(computer) => {
+                state
+                    .tools
+                    .revoke(&name, &computer, close_code::TOOLS_REVOKED);
+            }
+            Err(error) => return error_response(&error),
+        },
+        None => {
+            state.tools.revoke(
+                &name,
+                &ComputerId::default_slot(),
+                close_code::TOOLS_REVOKED,
+            );
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `DELETE /admin/sessions/{session}/tools-attach/{computer}` — revoke one
+/// specific computer's tools-attach grant and close its socket if attached.
+async fn admin_tools_revoke_computer(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Path((session, computer)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
+    }
+    let name = match SessionName::parse(&session) {
+        Ok(name) => name,
+        Err(error) => return error_response(&error),
+    };
+    let computer_id = match ComputerId::parse(&computer) {
+        Ok(c) => c,
+        Err(error) => return error_response(&error),
+    };
+    state
+        .tools
+        .revoke(&name, &computer_id, close_code::TOOLS_REVOKED);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -2323,5 +2479,13 @@ mod tests {
             status(&Error::Other("x".into())),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn retry_after_secs_rounds_up_fractional_seconds() {
+        assert_eq!(retry_after_secs(Duration::ZERO), "1");
+        assert_eq!(retry_after_secs(Duration::from_millis(1)), "1");
+        assert_eq!(retry_after_secs(Duration::from_millis(4001)), "5");
+        assert_eq!(retry_after_secs(Duration::from_secs(5)), "5");
     }
 }

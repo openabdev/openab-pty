@@ -69,6 +69,52 @@ impl fmt::Display for SessionName {
     }
 }
 
+/// Default computer slot used when legacy single-computer callers omit
+/// `computer_id`.
+pub const DEFAULT_COMPUTER_ID: &str = "default";
+
+/// Validated computer identity for multi-slot tools attach. Restricted to
+/// `[a-zA-Z0-9_-]{1,64}` without `__` so it is safe in URLs, log lines, and
+/// `<computer>__<tool>` MCP tool names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ComputerId(String);
+
+impl ComputerId {
+    /// Parse a computer id, rejecting anything outside the allowlist or
+    /// containing the `__` tool-name separator.
+    pub fn parse(s: &str) -> Result<Self, Error> {
+        let ok = !s.is_empty()
+            && s.len() <= 64
+            && !s.contains("__")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if ok {
+            Ok(Self(s.to_string()))
+        } else {
+            Err(Error::InvalidComputerId(s.to_string()))
+        }
+    }
+
+    /// Legacy single-computer slot when `computer_id` is omitted.
+    pub fn default_slot() -> Self {
+        Self(DEFAULT_COMPUTER_ID.to_owned())
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.0 == DEFAULT_COMPUTER_ID
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ComputerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Monotonically increasing per-session fence. Bumped by renew, kill, and
 /// restart-in-place; every outstanding attach token for the session becomes
 /// invalid the moment it changes.
@@ -122,6 +168,7 @@ pub mod close_code {
 #[derive(Debug)]
 pub enum Error {
     InvalidSessionName(String),
+    InvalidComputerId(String),
     NotFound(SessionName),
     AlreadyExists(SessionName),
     CapacityExceeded {
@@ -140,6 +187,12 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidSessionName(s) => {
                 write!(f, "invalid session name {s:?}: expected [a-z0-9-]{{1,32}}")
+            }
+            Self::InvalidComputerId(s) => {
+                write!(
+                    f,
+                    "invalid computer id {s:?}: expected [a-zA-Z0-9_-]{{1,64}} without '__'"
+                )
             }
             Self::NotFound(n) => write!(f, "no such session: {n}"),
             Self::AlreadyExists(n) => write!(f, "session already exists: {n}"),

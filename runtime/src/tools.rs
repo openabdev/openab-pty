@@ -50,18 +50,18 @@
 use crate::audit::{hash_fingerprint, AuditEvent, AuditKind, AuditLogger};
 use crate::close_code;
 use crate::containment::SecretBytes;
-use crate::{Error, SessionName};
+use crate::{ComputerId, Error, SessionName};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{future::join_all, SinkExt, StreamExt};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Default lifetime when the mint request omits `ttl_secs`.
 pub const DEFAULT_TOOLS_ATTACH_TTL: Duration = Duration::from_secs(60 * 60);
@@ -77,6 +77,14 @@ pub const MAX_INFLIGHT_PER_SESSION: usize = 64;
 /// is told so. Screenshots and AppleScript can be slow; a hung Mac must not be
 /// a hung CLI.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Per-computer timeout when aggregating `tools/list` across attached Macs, so
+/// one hung Mac does not stall discovery of other attached computers.
+pub const TOOLS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-slot attach burst limit to prevent rapid duplicate-`computer_id`
+/// takeover storms and `TIME_WAIT` accumulation.
+const ATTACH_RATE_LIMIT: u32 = 5;
+const ATTACH_RATE_WINDOW: Duration = Duration::from_secs(5);
+const ATTACH_RATE_COOLDOWN: Duration = Duration::from_secs(5);
 /// Largest JSON-RPC body accepted from the loopback side.
 pub const MAX_LOOPBACK_BODY_BYTES: usize = 1024 * 1024;
 /// Largest WS message accepted from the Mac. Screenshot results are base64 PNGs
@@ -109,6 +117,7 @@ const TO_MAC_QUEUE: usize = 64;
 struct Grant {
     hash: [u8; 32],
     expires_at: Instant,
+    epoch: u64,
 }
 
 /// Why a session's Mac last went away, kept so `instance_status` can tell an
@@ -131,9 +140,19 @@ pub struct MintedToolsAttach {
 // Attached socket
 // ---------------------------------------------------------------------------
 
+/// Composite key for per-(session, computer) slots in `ToolsHub`.
+pub type SlotKey = (SessionName, ComputerId);
+
+#[derive(Clone, Default)]
+struct AttachRateState {
+    timestamps: VecDeque<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
 /// One reverse-attached Mac. Dropped from the hub when its socket closes.
 pub struct Attached {
     session: SessionName,
+    computer: ComputerId,
     peer: String,
     since: Instant,
     to_mac: mpsc::Sender<Message>,
@@ -141,6 +160,7 @@ pub struct Attached {
     next_id: AtomicU64,
     closed: AtomicBool,
     close_code: AtomicU64,
+    close_tx: watch::Sender<bool>,
     server_info: Mutex<Option<Value>>,
 }
 
@@ -157,6 +177,7 @@ impl Attached {
             code,
             reason: close_reason(code).into(),
         })));
+        let _ = self.close_tx.send(true);
         self.fail_pending();
     }
 
@@ -175,7 +196,16 @@ impl Attached {
 
     /// Forward one request to the Mac and wait for its response, with the id
     /// rewritten so concurrent loopback callers cannot collide.
-    async fn call(&self, mut request: Value) -> Result<Value, CallError> {
+    async fn call(&self, request: Value) -> Result<Value, CallError> {
+        self.call_with_timeout(request, REQUEST_TIMEOUT).await
+    }
+
+    /// Forward one request to the Mac with an explicit timeout.
+    async fn call_with_timeout(
+        &self,
+        mut request: Value,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
         if self.is_closed() {
             return Err(CallError::NotAttached);
         }
@@ -192,16 +222,24 @@ impl Attached {
         if let Some(object) = request.as_object_mut() {
             object.insert("id".into(), json!(id));
         }
-        if self
-            .to_mac
-            .send(Message::Text(request.to_string().into()))
-            .await
-            .is_err()
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(
+            deadline,
+            self.to_mac.send(Message::Text(request.to_string().into())),
+        )
+        .await
         {
-            self.pending.lock().remove(&id);
-            return Err(CallError::NotAttached);
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.pending.lock().remove(&id);
+                return Err(CallError::NotAttached);
+            }
+            Err(_) => {
+                self.pending.lock().remove(&id);
+                return Err(CallError::Timeout);
+            }
         }
-        match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(CallError::NotAttached),
             Err(_) => {
@@ -246,6 +284,7 @@ impl Attached {
         json!({
             "attached": true,
             "session": self.session.as_str(),
+            "computer_id": self.computer.as_str(),
             "peer": self.peer,
             "attached_for_secs": self.since.elapsed().as_secs(),
             "in_flight": self.pending.lock().len(),
@@ -293,17 +332,27 @@ impl CallError {
 ///
 /// Held by the server state. The admin routes mint and revoke; the attach route
 /// verifies and installs sockets; the loopback route calls; the ticker sweeps.
+///
+/// Lock order when multiple maps are held together: `grants` -> `attached`.
 pub struct ToolsHub {
-    grants: Mutex<HashMap<SessionName, Grant>>,
+    grants: Mutex<HashMap<SlotKey, Grant>>,
     /// Random per-session path component for the loopback endpoint. Created
     /// when a session's child is spawned, so it exists before the CLI can ask.
     loopback_keys: Mutex<HashMap<SessionName, [u8; 32]>>,
-    attached: Mutex<HashMap<SessionName, Arc<Attached>>>,
-    /// Last detach per session. Recorded when the current socket goes away or a
-    /// grant is revoked; forgotten with the session.
-    last_detach: Mutex<HashMap<SessionName, Detach>>,
+    attached: Mutex<HashMap<SlotKey, Arc<Attached>>>,
+    /// Last detach per (session, computer). Recorded when the current socket
+    /// goes away or a grant is revoked; forgotten with the session.
+    last_detach: Mutex<HashMap<SlotKey, Detach>>,
+    /// Per-slot attach rate state to throttle duplicate `computer_id` takeover
+    /// storms and prevent `TIME_WAIT` accumulation.
+    attach_rate: Mutex<HashMap<SlotKey, AttachRateState>>,
+    next_epoch: AtomicU64,
+    has_post_verify_gate: AtomicBool,
+    post_verify_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     max_ttl: Duration,
     ping_interval: Duration,
+    request_timeout: Duration,
+    list_timeout: Duration,
     audit: AuditLogger,
 }
 
@@ -316,8 +365,14 @@ impl ToolsHub {
             loopback_keys: Mutex::new(HashMap::new()),
             attached: Mutex::new(HashMap::new()),
             last_detach: Mutex::new(HashMap::new()),
+            attach_rate: Mutex::new(HashMap::new()),
+            next_epoch: AtomicU64::new(1),
+            has_post_verify_gate: AtomicBool::new(false),
+            post_verify_gate: Mutex::new(None),
             max_ttl,
             ping_interval: PING_INTERVAL,
+            request_timeout: REQUEST_TIMEOUT,
+            list_timeout: TOOLS_LIST_TIMEOUT,
             audit,
         }
     }
@@ -329,17 +384,38 @@ impl ToolsHub {
         self
     }
 
+    /// Override the forwarded `tools/call` timeout ([`REQUEST_TIMEOUT`] by default).
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Override the per-computer `tools/list` aggregation timeout ([`TOOLS_LIST_TIMEOUT`] by default).
+    pub fn with_list_timeout(mut self, timeout: Duration) -> Self {
+        self.list_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
     pub fn max_ttl(&self) -> Duration {
         self.max_ttl
     }
 
     // -- grants -------------------------------------------------------------
 
-    /// Mint (or rotate) the attach secret for a session. A live attach, if any,
-    /// keeps its socket: renewal is "new secret, same connection", so a Mac that
-    /// redials after the old secret expires is not evicted mid-grant.
-    pub fn mint(&self, session: &SessionName) -> Result<MintedToolsAttach, Error> {
-        self.mint_with_ttl(session, DEFAULT_TOOLS_ATTACH_TTL.min(self.max_ttl))
+    /// Mint (or rotate) the attach secret for a `(session, computer)` slot. A
+    /// live attach, if any, keeps its socket: renewal is "new secret, same
+    /// connection", so a Mac that redials after the old secret expires is not
+    /// evicted mid-grant.
+    pub fn mint(
+        &self,
+        session: &SessionName,
+        computer: &ComputerId,
+    ) -> Result<MintedToolsAttach, Error> {
+        self.mint_with_ttl(
+            session,
+            computer,
+            DEFAULT_TOOLS_ATTACH_TTL.min(self.max_ttl),
+        )
     }
 
     /// Mint with the admin caller's requested lifetime. Refuse rather than cap:
@@ -348,9 +424,10 @@ impl ToolsHub {
     pub fn mint_with_ttl(
         &self,
         session: &SessionName,
+        computer: &ComputerId,
         ttl: Duration,
     ) -> Result<MintedToolsAttach, Error> {
-        self.mint_with_ttl_at(session, ttl, Instant::now(), None)
+        self.mint_with_ttl_at(session, computer, ttl, Instant::now(), None)
     }
 
     /// [`Self::mint_with_ttl`] with a caller-supplied `now` and an optional
@@ -360,6 +437,7 @@ impl ToolsHub {
     pub fn mint_with_ttl_at(
         &self,
         session: &SessionName,
+        computer: &ComputerId,
         ttl: Duration,
         now: Instant,
         cap: Option<Instant>,
@@ -376,14 +454,21 @@ impl ToolsHub {
         let encoded = random_hex()?;
         let hash = sha256(&encoded);
         let expires_at = cap.map_or(now + ttl, |cap| (now + ttl).min(cap));
-        self.grants
-            .lock()
-            .insert(session.clone(), Grant { hash, expires_at });
+        let key = (session.clone(), computer.clone());
+        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.grants.lock().insert(
+            key,
+            Grant {
+                hash,
+                expires_at,
+                epoch,
+            },
+        );
         self.audit.record(
             AuditEvent::new(AuditKind::ToolsGrantMinted)
                 .session_name(session)
                 .fingerprint(hash_fingerprint(&hash))
-                .detail(format!("ttl_secs={}", ttl.as_secs())),
+                .detail(format!("computer={computer} ttl_secs={}", ttl.as_secs())),
         );
         Ok(MintedToolsAttach {
             plaintext: SecretBytes::new(encoded),
@@ -392,17 +477,21 @@ impl ToolsHub {
         })
     }
 
-    /// Drop the grant and close any live attach with `code`. Returns whether
-    /// there was anything to revoke.
-    pub fn revoke(&self, session: &SessionName, code: u16) -> bool {
-        let grant = self.grants.lock().remove(session);
-        let attached = self.attached.lock().remove(session);
+    /// Drop the grant and close any live attach for `(session, computer)` with
+    /// `code`. Returns whether there was anything to revoke.
+    pub fn revoke(&self, session: &SessionName, computer: &ComputerId, code: u16) -> bool {
+        let key = (session.clone(), computer.clone());
+        let (grant, attached) = {
+            let mut grants = self.grants.lock();
+            let mut attached_map = self.attached.lock();
+            (grants.remove(&key), attached_map.remove(&key))
+        };
         if let Some(grant) = &grant {
             self.audit.record(
                 AuditEvent::new(AuditKind::ToolsGrantRevoked)
                     .session_name(session)
                     .fingerprint(hash_fingerprint(&grant.hash))
-                    .detail(close_reason(code)),
+                    .detail(format!("computer={computer} {}", close_reason(code))),
             );
         }
         if let Some(attached) = &attached {
@@ -410,14 +499,42 @@ impl ToolsHub {
         }
         let revoked = grant.is_some() || attached.is_some();
         if revoked {
-            self.record_detach(session, code);
+            self.record_detach(session, computer, code);
         }
         revoked
     }
 
-    fn record_detach(&self, session: &SessionName, code: u16) {
+    /// Drop all grants and close all live attaches for `session` with `code`.
+    /// Returns whether anything was revoked.
+    pub fn revoke_session(&self, session: &SessionName, code: u16) -> bool {
+        let mut computers: Vec<ComputerId> = self
+            .grants
+            .lock()
+            .keys()
+            .filter(|(s, _)| s == session)
+            .map(|(_, c)| c.clone())
+            .collect();
+        computers.extend(
+            self.attached
+                .lock()
+                .keys()
+                .filter(|(s, _)| s == session)
+                .map(|(_, c)| c.clone()),
+        );
+        computers.sort();
+        computers.dedup();
+        let mut any = false;
+        for computer in computers {
+            if self.revoke(session, &computer, code) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn record_detach(&self, session: &SessionName, computer: &ComputerId, code: u16) {
         self.last_detach.lock().insert(
-            session.clone(),
+            (session.clone(), computer.clone()),
             Detach {
                 code,
                 at: Instant::now(),
@@ -425,45 +542,96 @@ impl ToolsHub {
         );
     }
 
-    /// Constant-time verification of a presented attach secret. Erases the
-    /// presented bytes before returning, as [`crate::token`] does.
+    /// Constant-time verification of a presented attach secret for
+    /// `(session, computer)`. Erases the presented bytes before returning, as
+    /// [`crate::token`] does. Returns the active grant's epoch so
+    /// [`Self::serve_attached`] can detect a concurrent revoke before install.
     pub fn verify(
         &self,
         session: &SessionName,
+        computer: &ComputerId,
         presented: &mut SecretBytes,
         source: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let presented_hash = sha256(presented.as_bytes());
         presented.zeroize();
         let now = Instant::now();
+        let key = (session.clone(), computer.clone());
         let mut grants = self.grants.lock();
-        let ok = grants.get(session).is_some_and(|grant| {
-            grant.expires_at > now && bool::from(presented_hash.ct_eq(&grant.hash))
+        let epoch = grants.get(&key).and_then(|grant| {
+            (grant.expires_at > now && bool::from(presented_hash.ct_eq(&grant.hash)))
+                .then_some(grant.epoch)
         });
-        if ok {
-            return Ok(());
+        if let Some(epoch) = epoch {
+            return Ok(epoch);
         }
         if grants
-            .get(session)
+            .get(&key)
             .is_some_and(|grant| grant.expires_at <= now)
         {
-            grants.remove(session);
+            grants.remove(&key);
         }
         drop(grants);
         self.audit.record(
             AuditEvent::new(AuditKind::ToolsAuthFailure)
                 .session_name(session)
                 .source(source)
-                .detail("invalid_or_expired_tools_attach_secret"),
+                .detail(format!(
+                    "computer={computer} invalid_or_expired_tools_attach_secret"
+                )),
         );
         Err(Error::Unauthorized)
     }
 
-    fn grant_expiry(&self, session: &SessionName) -> Option<Instant> {
+    /// Per-`(session, computer)` attach rate limiter. Prevents rapid duplicate
+    /// `computer_id` contention from looping through `TAKEOVER` and building up
+    /// a `TIME_WAIT` storm.
+    pub fn check_attach_rate(
+        &self,
+        session: &SessionName,
+        computer: &ComputerId,
+    ) -> Result<(), Duration> {
+        let now = Instant::now();
+        let key = (session.clone(), computer.clone());
+        let mut map = self.attach_rate.lock();
+        let state = map.entry(key).or_default();
+        if let Some(until) = state.cooldown_until {
+            if until > now {
+                return Err(until.duration_since(now));
+            }
+            state.cooldown_until = None;
+            state.timestamps.clear();
+        }
+        while state
+            .timestamps
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > ATTACH_RATE_WINDOW)
+        {
+            state.timestamps.pop_front();
+        }
+        if state.timestamps.len() >= ATTACH_RATE_LIMIT as usize {
+            let until = now + ATTACH_RATE_COOLDOWN;
+            state.cooldown_until = Some(until);
+            return Err(ATTACH_RATE_COOLDOWN);
+        }
+        state.timestamps.push_back(now);
+        Ok(())
+    }
+
+    fn grant_expiry(&self, session: &SessionName, computer: &ComputerId) -> Option<Instant> {
         self.grants
             .lock()
-            .get(session)
+            .get(&(session.clone(), computer.clone()))
             .map(|grant| grant.expires_at)
+    }
+
+    fn any_grant_expiry(&self, session: &SessionName) -> Option<Instant> {
+        self.grants
+            .lock()
+            .iter()
+            .filter(|((s, _), _)| s == session)
+            .map(|(_, g)| g.expires_at)
+            .max()
     }
 
     // -- loopback keys --------------------------------------------------------
@@ -516,23 +684,53 @@ impl ToolsHub {
 
     pub fn forget_session(&self, session: &SessionName) {
         self.loopback_keys.lock().remove(session);
-        self.revoke(session, close_code::SESSION_ENDED);
-        self.last_detach.lock().remove(session);
+        self.revoke_session(session, close_code::SESSION_ENDED);
+        self.last_detach.lock().retain(|(s, _), _| s != session);
+        self.attach_rate.lock().retain(|(s, _), _| s != session);
+    }
+
+    #[doc(hidden)]
+    pub fn arm_post_verify_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.post_verify_gate.lock() = Some((entered_tx, release_rx));
+        self.has_post_verify_gate.store(true, Ordering::Release);
+        (entered_rx, release_tx)
+    }
+
+    #[doc(hidden)]
+    pub async fn wait_post_verify_gate(&self) {
+        if !self.has_post_verify_gate.load(Ordering::Acquire) {
+            return;
+        }
+        let gate = self.post_verify_gate.lock().take();
+        self.has_post_verify_gate.store(false, Ordering::Release);
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
     }
 
     // -- attach ----------------------------------------------------------------
 
-    /// Install a verified socket as the session's Mac. Any incumbent is evicted
-    /// with `TAKEOVER`. Runs until the socket closes.
+    /// Install a verified socket as `(session, computer)` if its grant epoch
+    /// is still active and unrevoked. Any incumbent for the SAME
+    /// `(session, computer)` is evicted with `TAKEOVER`; different
+    /// `computer_id`s on the same session do not evict each other. Runs until
+    /// the socket closes.
     pub async fn serve_attached(
         self: &Arc<Self>,
         session: SessionName,
+        computer: ComputerId,
+        grant_epoch: u64,
         socket: WebSocket,
         peer: String,
     ) {
         let (to_mac, mut from_hub) = mpsc::channel::<Message>(TO_MAC_QUEUE);
+        let (close_tx, mut close_rx) = watch::channel(false);
         let attached = Arc::new(Attached {
             session: session.clone(),
+            computer: computer.clone(),
             peer: peer.clone(),
             since: Instant::now(),
             to_mac,
@@ -540,34 +738,102 @@ impl ToolsHub {
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             close_code: AtomicU64::new(0),
+            close_tx,
             server_info: Mutex::new(None),
         });
-        let evicted = self
-            .attached
-            .lock()
-            .insert(session.clone(), attached.clone());
+        let key = (session.clone(), computer.clone());
+        let (grant_valid, evicted) = {
+            let now = Instant::now();
+            let grants = self.grants.lock();
+            let valid = grants
+                .get(&key)
+                .is_some_and(|g| g.expires_at > now && g.epoch == grant_epoch);
+            if !valid {
+                (false, None)
+            } else {
+                let evicted = self.attached.lock().insert(key.clone(), attached.clone());
+                (true, evicted)
+            }
+        };
+        if !grant_valid {
+            tracing::info!(
+                %session,
+                %computer,
+                "tools attach lost race against grant revoke or expiry before install"
+            );
+            let (mut sink, _) = socket.split();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                sink.send(Message::Close(Some(CloseFrame {
+                    code: close_code::TOOLS_REVOKED,
+                    reason: close_reason(close_code::TOOLS_REVOKED).into(),
+                }))),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+            return;
+        }
         if let Some(incumbent) = evicted {
-            tracing::info!(%session, "tools attach replaced an incumbent Mac");
+            tracing::info!(%session, %computer, "tools attach replaced an incumbent Mac");
             incumbent.close(close_code::TAKEOVER);
         }
         self.audit.record(
             AuditEvent::new(AuditKind::ToolsAttach)
                 .session_name(&session)
-                .source(&peer),
+                .source(&peer)
+                .detail(format!("computer={computer}")),
         );
 
         let (mut sink, mut stream) = socket.split();
-        let writer = tokio::spawn(async move {
-            while let Some(message) = from_hub.recv().await {
+        let mut writer_close_rx = attached.close_tx.subscribe();
+        let writer_attached = attached.clone();
+        let mut writer = tokio::spawn(async move {
+            let mut sent_close = false;
+            loop {
+                if *writer_close_rx.borrow() {
+                    break;
+                }
+                let next_msg = tokio::select! {
+                    biased;
+                    _ = writer_close_rx.changed() => {
+                        if *writer_close_rx.borrow() {
+                            None
+                        } else {
+                            continue;
+                        }
+                    }
+                    msg = from_hub.recv() => msg,
+                };
+                let Some(message) = next_msg else {
+                    break;
+                };
                 let closing = matches!(message, Message::Close(_));
-                if sink.send(message).await.is_err() {
+                if tokio::time::timeout(Duration::from_secs(2), sink.send(message))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    sent_close = true;
                     break;
                 }
                 if closing {
+                    sent_close = true;
                     break;
                 }
             }
-            let _ = sink.close().await;
+            if !sent_close && writer_attached.is_closed() {
+                let code = writer_attached.close_code.load(Ordering::Acquire) as u16;
+                if code != 0 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        sink.send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: close_reason(code).into(),
+                        }))),
+                    )
+                    .await;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(500), sink.close()).await;
         });
 
         // The runtime is the MCP client on this socket: handshake with the Mac so
@@ -607,6 +873,9 @@ impl ToolsHub {
         ping.tick().await;
         let mut missed: u32 = 0;
         loop {
+            if *close_rx.borrow() {
+                break;
+            }
             tokio::select! {
                 frame = stream.next() => {
                     let Some(Ok(frame)) = frame else { break };
@@ -625,6 +894,11 @@ impl ToolsHub {
                         }
                         Message::Pong(_) => {}
                         Message::Close(_) => break,
+                    }
+                }
+                _ = close_rx.changed() => {
+                    if *close_rx.borrow() {
+                        break;
                     }
                 }
                 _ = ping.tick() => {
@@ -656,29 +930,46 @@ impl ToolsHub {
         {
             let mut map = self.attached.lock();
             if map
-                .get(&session)
+                .get(&key)
                 .is_some_and(|current| Arc::ptr_eq(current, &attached))
             {
-                map.remove(&session);
+                map.remove(&key);
                 drop(map);
-                self.record_detach(&session, code);
+                self.record_detach(&session, &computer, code);
             }
         }
-        let _ = writer.await;
+        if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
         self.audit.record(
             AuditEvent::new(AuditKind::ToolsDetach)
                 .session_name(&session)
                 .source(&peer)
-                .detail(close_reason(code)),
+                .detail(format!("computer={computer} {}", close_reason(code))),
         );
     }
 
-    fn attached_for(&self, session: &SessionName) -> Option<Arc<Attached>> {
+    fn attached_for(&self, session: &SessionName, computer: &ComputerId) -> Option<Arc<Attached>> {
         self.attached
             .lock()
-            .get(session)
+            .get(&(session.clone(), computer.clone()))
             .filter(|attached| !attached.is_closed())
             .cloned()
+    }
+
+    fn attached_for_session(&self, session: &SessionName) -> Vec<(ComputerId, Arc<Attached>)> {
+        let mut slots: Vec<(ComputerId, Arc<Attached>)> = self
+            .attached
+            .lock()
+            .iter()
+            .filter(|((s, _), a)| s == session && !a.is_closed())
+            .map(|((_, c), a)| (c.clone(), a.clone()))
+            .collect();
+        slots.sort_by(|(a, _), (b, _)| a.cmp(b));
+        slots
     }
 
     // -- loopback surface -------------------------------------------------------
@@ -702,12 +993,14 @@ impl ToolsHub {
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "tools/list" => Some(self.tools_list(session, id, request).await),
             "tools/call" => Some(self.tools_call(session, id, request).await),
-            _ => match self.attached_for(session) {
-                Some(attached) => Some(forward(&attached, id, request).await),
+            _ => match self.attached_for(session, &ComputerId::default_slot()) {
+                Some(attached) => {
+                    Some(forward_with_timeout(&attached, id, request, self.request_timeout).await)
+                }
                 None => Some(rpc_error(
                     id,
                     -32601,
-                    "method not available: no Mac is attached to this session",
+                    "method not available: no default Mac is attached to this session",
                 )),
             },
         }
@@ -726,7 +1019,7 @@ impl ToolsHub {
         } else {
             MCP_PROTOCOL_VERSION
         };
-        let attached = self.attached_for(session).is_some();
+        let attached = !self.attached_for_session(session).is_empty();
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -749,36 +1042,81 @@ impl ToolsHub {
             "description": "Whether a Mac is attached to this PTY session through openab-pty, and for how long the grant lasts. Answered by the runtime itself; works even when nothing is attached.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         });
-        let Some(attached) = self.attached_for(session) else {
+        let slots = self.attached_for_session(session);
+        if slots.is_empty() {
             return json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [status_tool] } });
-        };
-        let mut response = forward(&attached, id.clone(), request).await;
-        match response
-            .get_mut("result")
-            .and_then(|r| r.get_mut("tools"))
-            .and_then(Value::as_array_mut)
-        {
-            Some(tools) => {
-                tools.retain(|tool| tool.get("name").and_then(Value::as_str) != Some(STATUS_TOOL));
-                tools.push(status_tool);
-                response
-            }
-            // Error from the Mac, or an unexpected shape: still surface the local
-            // tool so the agent can ask what is going on.
-            None => json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": [status_tool] } }),
         }
+        let list_timeout = self.list_timeout;
+        let futures = slots.into_iter().map(|(computer, attached)| {
+            let req = request.clone();
+            async move {
+                let res = attached.call_with_timeout(req, list_timeout).await;
+                (computer, res)
+            }
+        });
+        let results = join_all(futures).await;
+        let mut merged_tools: Vec<Value> = Vec::new();
+        for (computer, res) in results {
+            let Ok(mut response) = res else {
+                // Single-computer timeout or error is isolated: skip this slot
+                // without failing or blocking the remaining attached computers.
+                continue;
+            };
+            let Some(tools) = response
+                .get_mut("result")
+                .and_then(|r| r.get_mut("tools"))
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for mut tool in tools.drain(..) {
+                let Some(tool_name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if tool_name == STATUS_TOOL {
+                    continue;
+                }
+                if !computer.is_default() || tool_name.contains("__") {
+                    let prefixed = format!("{}__{}", computer.as_str(), tool_name);
+                    if let Some(obj) = tool.as_object_mut() {
+                        obj.insert("name".into(), Value::String(prefixed));
+                    }
+                }
+                merged_tools.push(tool);
+            }
+        }
+        merged_tools.push(status_tool);
+        json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": merged_tools } })
     }
 
-    async fn tools_call(&self, session: &SessionName, id: Value, request: Value) -> Value {
+    async fn tools_call(&self, session: &SessionName, id: Value, mut request: Value) -> Value {
         let name = request
             .get("params")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
         if name == STATUS_TOOL {
-            let status = match self.attached_for(session) {
-                Some(attached) => attached.status(self.grant_expiry(session)),
-                None => self.detached_status(session),
+            let slots = self.attached_for_session(session);
+            let status = if slots.is_empty() {
+                self.detached_status(session)
+            } else if slots.len() == 1 && slots[0].0.is_default() {
+                let (comp, attached) = &slots[0];
+                attached.status(self.grant_expiry(session, comp))
+            } else {
+                let computers: Vec<Value> = slots
+                    .iter()
+                    .map(|(comp, attached)| attached.status(self.grant_expiry(session, comp)))
+                    .collect();
+                let first = &computers[0];
+                json!({
+                    "attached": true,
+                    "session": session.as_str(),
+                    "computers": computers,
+                    "peer": first["peer"],
+                    "server": first["server"],
+                    "in_flight": first["in_flight"],
+                })
             };
             return json!({
                 "jsonrpc": "2.0",
@@ -790,11 +1128,31 @@ impl ToolsHub {
                 }
             });
         }
-        match self.attached_for(session) {
-            Some(attached) => forward(&attached, id, request).await,
+        if let Some((comp_str, tool_name)) = name.split_once("__") {
+            let Ok(computer) = ComputerId::parse(comp_str) else {
+                return tool_error_result(id, CallError::NotAttached.message());
+            };
+            if let Some(params) = request.get_mut("params").and_then(Value::as_object_mut) {
+                params.insert("name".into(), Value::String(tool_name.to_owned()));
+            }
+            return match self.attached_for(session, &computer) {
+                Some(attached) => {
+                    forward_with_timeout(&attached, id, request, self.request_timeout).await
+                }
+                None if self.grant_expiry(session, &computer).is_some() => {
+                    tool_error_result(id, REDIAL_HINT)
+                }
+                None => tool_error_result(id, CallError::NotAttached.message()),
+            };
+        }
+        let default_comp = ComputerId::default_slot();
+        match self.attached_for(session, &default_comp) {
+            Some(attached) => {
+                forward_with_timeout(&attached, id, request, self.request_timeout).await
+            }
             // A tool error, not a protocol error: the agent reads the text and
             // can tell the human, instead of its MCP client tearing down.
-            None if self.grant_expiry(session).is_some() => tool_error_result(id, REDIAL_HINT),
+            None if self.any_grant_expiry(session).is_some() => tool_error_result(id, REDIAL_HINT),
             None => tool_error_result(id, CallError::NotAttached.message()),
         }
     }
@@ -803,8 +1161,14 @@ impl ToolsHub {
     /// like a lost lease; the last detach reason and a hint say whether to wait
     /// for the Mac's redial or to ask the human.
     fn detached_status(&self, session: &SessionName) -> Value {
-        let grant_pending = self.grant_expiry(session).is_some();
-        let last = self.last_detach.lock().get(session).copied();
+        let grant_pending = self.any_grant_expiry(session).is_some();
+        let last = self
+            .last_detach
+            .lock()
+            .iter()
+            .filter(|((s, _), _)| s == session)
+            .map(|(_, d)| *d)
+            .max_by_key(|d| d.at);
         let hint = match (grant_pending, last.map(|d| d.code)) {
             (true, Some(close_code::LIVENESS_TIMEOUT)) => LIVENESS_HINT,
             (true, _) => REDIAL_HINT,
@@ -828,21 +1192,23 @@ impl ToolsHub {
     /// `SESSION_ENDED` and forgets everything about it.
     pub fn sweep(&self, session_exists: impl Fn(&SessionName) -> bool) {
         let now = Instant::now();
-        let expired: Vec<SessionName> = self
+        let expired: Vec<SlotKey> = self
             .grants
             .lock()
             .iter()
             .filter(|(_, grant)| grant.expires_at <= now)
-            .map(|(name, _)| name.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for name in expired {
-            tracing::info!(session = %name, "tools attach grant expired");
-            self.revoke(&name, close_code::TTL_EXPIRED);
+        for (name, computer) in expired {
+            tracing::info!(session = %name, %computer, "tools attach grant expired");
+            self.revoke(&name, &computer, close_code::TTL_EXPIRED);
         }
-        let mut known: Vec<SessionName> = self.grants.lock().keys().cloned().collect();
-        known.extend(self.attached.lock().keys().cloned());
+        let mut known: Vec<SessionName> =
+            self.grants.lock().keys().map(|(s, _)| s.clone()).collect();
+        known.extend(self.attached.lock().keys().map(|(s, _)| s.clone()));
         known.extend(self.loopback_keys.lock().keys().cloned());
-        known.extend(self.last_detach.lock().keys().cloned());
+        known.extend(self.last_detach.lock().keys().map(|(s, _)| s.clone()));
+        known.extend(self.attach_rate.lock().keys().map(|(s, _)| s.clone()));
         known.sort();
         known.dedup();
         for name in known {
@@ -852,15 +1218,15 @@ impl ToolsHub {
         }
         // Attaches whose socket task has already finished but which, for any
         // reason, are still mapped.
-        let stale: Vec<SessionName> = self
+        let stale: Vec<SlotKey> = self
             .attached
             .lock()
             .iter()
             .filter(|(_, attached)| attached.is_closed())
-            .map(|(name, _)| name.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for name in stale {
-            self.attached.lock().remove(&name);
+        for key in stale {
+            self.attached.lock().remove(&key);
         }
     }
 
@@ -877,20 +1243,67 @@ impl ToolsHub {
         let mut out = serde_json::Map::new();
         let grants = self.grants.lock();
         let attached = self.attached.lock();
-        let mut names: Vec<&SessionName> = grants.keys().chain(attached.keys()).collect();
+        let mut names: Vec<SessionName> = grants
+            .keys()
+            .chain(attached.keys())
+            .map(|(s, _)| s.clone())
+            .collect();
         names.sort();
         names.dedup();
+        let now = Instant::now();
         for name in names {
-            let grant = grants.get(name);
-            let live = attached.get(name).filter(|a| !a.is_closed());
+            let mut comp_names: Vec<ComputerId> = grants
+                .keys()
+                .chain(attached.keys())
+                .filter(|(s, _)| s == &name)
+                .map(|(_, c)| c.clone())
+                .collect();
+            comp_names.sort();
+            comp_names.dedup();
+
+            let mut computers = serde_json::Map::new();
+            let mut any_granted = false;
+            let mut max_expires: Option<u64> = None;
+            let mut any_attached = false;
+            let mut first_peer: Option<String> = None;
+
+            for comp in comp_names {
+                let key = (name.clone(), comp.clone());
+                let grant = grants.get(&key);
+                let live = attached.get(&key).filter(|a| !a.is_closed());
+                let expires_in =
+                    grant.map(|g| g.expires_at.saturating_duration_since(now).as_secs());
+                if grant.is_some() {
+                    any_granted = true;
+                }
+                if let Some(secs) = expires_in {
+                    max_expires = Some(max_expires.map_or(secs, |m| m.max(secs)));
+                }
+                if let Some(a) = live {
+                    any_attached = true;
+                    if first_peer.is_none() {
+                        first_peer = Some(a.peer.clone());
+                    }
+                }
+                computers.insert(
+                    comp.as_str().to_owned(),
+                    json!({
+                        "granted": grant.is_some(),
+                        "grant_expires_in_secs": expires_in,
+                        "attached": live.is_some(),
+                        "peer": live.map(|a| a.peer.clone()),
+                    }),
+                );
+            }
+
             out.insert(
                 name.as_str().to_owned(),
                 json!({
-                    "granted": grant.is_some(),
-                    "grant_expires_in_secs": grant
-                        .map(|g| g.expires_at.saturating_duration_since(Instant::now()).as_secs()),
-                    "attached": live.is_some(),
-                    "peer": live.map(|a| a.peer.clone()),
+                    "granted": any_granted,
+                    "grant_expires_in_secs": max_expires,
+                    "attached": any_attached,
+                    "peer": first_peer,
+                    "computers": computers,
                 }),
             );
         }
@@ -898,7 +1311,7 @@ impl ToolsHub {
     }
 
     pub fn is_attached(&self, session: &SessionName) -> bool {
-        self.attached_for(session).is_some()
+        !self.attached_for_session(session).is_empty()
     }
 }
 
@@ -906,8 +1319,13 @@ impl ToolsHub {
 // Helpers
 // ---------------------------------------------------------------------------
 
-async fn forward(attached: &Attached, id: Value, request: Value) -> Value {
-    match attached.call(request).await {
+async fn forward_with_timeout(
+    attached: &Attached,
+    id: Value,
+    request: Value,
+    timeout: Duration,
+) -> Value {
+    match attached.call_with_timeout(request, timeout).await {
         Ok(mut response) => {
             if let Some(object) = response.as_object_mut() {
                 object.insert("id".into(), id);
@@ -958,7 +1376,7 @@ pub fn detach_reason(code: u16) -> &'static str {
 }
 
 /// What an agent is told while a grant is valid but no socket is attached.
-const REDIAL_HINT: &str = "No Mac is attached right now, but its grant is still valid: the Mac redials on its own, normally within 30 s. Wait, call instance_status again, then retry; ask the human to lend it again only if it stays detached for several minutes.";
+pub const REDIAL_HINT: &str = "No Mac is attached right now, but its grant is still valid: the Mac redials on its own, normally within 30 s. Wait, call instance_status again, then retry; ask the human to lend it again only if it stays detached for several minutes.";
 /// Same, after the runtime closed a Mac that stopped answering pings.
 const LIVENESS_HINT: &str = "Liveness timeout: the Mac stopped answering pings (usually because one tool call blocked it for over a minute) and the runtime closed the socket. The grant is still valid and the Mac redials on its own, normally within 30 s. Wait, call instance_status again, then retry; keep each call short and start long work as a background job (e.g. exec_start) instead of blocking in one call.";
 
@@ -990,33 +1408,39 @@ mod tests {
         SessionName::parse(name).unwrap()
     }
 
+    fn comp(name: &str) -> ComputerId {
+        ComputerId::parse(name).unwrap()
+    }
+
     #[test]
     fn a_minted_secret_verifies_once_per_presentation_and_is_erased() {
         let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
         let s = session("a");
-        let minted = hub.mint(&s).unwrap();
+        let c = comp("default");
+        let minted = hub.mint(&s, &c).unwrap();
         assert_eq!(minted.plaintext.len(), 64);
         let plain = minted.plaintext.as_bytes().to_vec();
         let mut presented = SecretBytes::new(plain.clone());
-        hub.verify(&s, &mut presented, "test").unwrap();
+        hub.verify(&s, &c, &mut presented, "test").unwrap();
         assert!(presented.as_bytes().iter().all(|b| *b == 0));
         // Reusable within the grant (the dialer redials on drop).
         let mut again = SecretBytes::new(plain);
-        hub.verify(&s, &mut again, "test").unwrap();
+        hub.verify(&s, &c, &mut again, "test").unwrap();
     }
 
     #[test]
     fn mint_uses_one_hour_by_default_and_honors_a_requested_ttl() {
         let hub = ToolsHub::new(DEFAULT_TOOLS_ATTACH_MAX_TTL, AuditLogger);
+        let c = comp("default");
         let before = Instant::now();
-        let defaulted = hub.mint(&session("defaulted")).unwrap();
+        let defaulted = hub.mint(&session("defaulted"), &c).unwrap();
         let default_lifetime = defaulted.expires_at.duration_since(before);
         assert!(default_lifetime >= Duration::from_secs(3599));
         assert!(default_lifetime <= Duration::from_secs(3601));
 
         let before = Instant::now();
         let requested = hub
-            .mint_with_ttl(&session("requested"), Duration::from_secs(2 * 60 * 60))
+            .mint_with_ttl(&session("requested"), &c, Duration::from_secs(2 * 60 * 60))
             .unwrap();
         let requested_lifetime = requested.expires_at.duration_since(before);
         assert!(requested_lifetime >= Duration::from_secs(7199));
@@ -1026,24 +1450,29 @@ mod tests {
     #[test]
     fn mint_refuses_zero_and_over_the_operator_maximum_instead_of_capping() {
         let hub = ToolsHub::new(Duration::from_secs(24 * 60 * 60), AuditLogger);
-        assert!(hub.mint_with_ttl(&session("zero"), Duration::ZERO).is_err());
+        let c = comp("default");
         assert!(hub
-            .mint_with_ttl(&session("over"), Duration::from_secs(24 * 60 * 60 + 1),)
+            .mint_with_ttl(&session("zero"), &c, Duration::ZERO)
+            .is_err());
+        assert!(hub
+            .mint_with_ttl(&session("over"), &c, Duration::from_secs(24 * 60 * 60 + 1))
             .is_err());
     }
 
     #[test]
     fn mint_at_expires_at_now_plus_ttl_but_never_past_the_cap() {
         let hub = ToolsHub::new(Duration::from_secs(7 * 86400), AuditLogger);
+        let c = comp("default");
         let now = Instant::now();
         let ttl = Duration::from_secs(7 * 86400);
         let free = hub
-            .mint_with_ttl_at(&session("free"), ttl, now, None)
+            .mint_with_ttl_at(&session("free"), &c, ttl, now, None)
             .unwrap();
         assert_eq!(free.expires_at, now + ttl);
         let capped = hub
             .mint_with_ttl_at(
                 &session("cap"),
+                &c,
                 ttl,
                 now,
                 Some(now + Duration::from_secs(5)),
@@ -1051,30 +1480,41 @@ mod tests {
             .unwrap();
         assert_eq!(capped.expires_at, now + Duration::from_secs(5));
         let roomy = hub
-            .mint_with_ttl_at(&session("roomy"), ttl, now, Some(now + ttl))
+            .mint_with_ttl_at(&session("roomy"), &c, ttl, now, Some(now + ttl))
             .unwrap();
         assert_eq!(roomy.expires_at, now + ttl);
         assert!(hub
-            .mint_with_ttl_at(&session("over"), ttl + Duration::from_secs(1), now, None)
+            .mint_with_ttl_at(
+                &session("over"),
+                &c,
+                ttl + Duration::from_secs(1),
+                now,
+                None
+            )
             .is_err());
     }
 
     fn verify_grant_at(
         hub: &ToolsHub,
         session: &SessionName,
+        computer: &ComputerId,
         presented: &[u8],
         at: Instant,
     ) -> bool {
         let presented_hash = sha256(presented);
-        hub.grants.lock().get(session).is_some_and(|grant| {
-            grant.expires_at > at && bool::from(presented_hash.ct_eq(&grant.hash))
-        })
+        hub.grants
+            .lock()
+            .get(&(session.clone(), computer.clone()))
+            .is_some_and(|grant| {
+                grant.expires_at > at && bool::from(presented_hash.ct_eq(&grant.hash))
+            })
     }
 
     #[test]
     fn multi_day_grants_remain_valid_past_24h_until_full_term() {
         let max = Duration::from_secs(365 * 86400);
         let hub = ToolsHub::new(max, AuditLogger);
+        let c = comp("default");
         let now = Instant::now();
         let past_24h = now + Duration::from_secs(86400 + 1);
 
@@ -1083,20 +1523,21 @@ mod tests {
             ("full-year", max),
         ] {
             let s = session(name);
-            let minted = hub.mint_with_ttl_at(&s, ttl, now, None).unwrap();
+            let minted = hub.mint_with_ttl_at(&s, &c, ttl, now, None).unwrap();
             let secret = minted.plaintext.as_bytes();
 
             assert!(
-                verify_grant_at(&hub, &s, secret, past_24h),
+                verify_grant_at(&hub, &s, &c, secret, past_24h),
                 "{name} grant must survive past the old 24h cap"
             );
             assert!(verify_grant_at(
                 &hub,
                 &s,
+                &c,
                 secret,
                 now + ttl - Duration::from_secs(1)
             ));
-            assert!(!verify_grant_at(&hub, &s, secret, now + ttl));
+            assert!(!verify_grant_at(&hub, &s, &c, secret, now + ttl));
         }
     }
 
@@ -1105,28 +1546,30 @@ mod tests {
         let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
         let a = session("a");
         let b = session("b");
-        let minted = hub.mint(&a).unwrap();
+        let c = comp("default");
+        let minted = hub.mint(&a, &c).unwrap();
 
-        hub.mint(&b).unwrap();
+        hub.mint(&b, &c).unwrap();
         let mut presented = SecretBytes::new(minted.plaintext.as_bytes().to_vec());
-        assert!(hub.verify(&b, &mut presented, "test").is_err());
+        assert!(hub.verify(&b, &c, &mut presented, "test").is_err());
     }
 
     #[test]
     fn revoke_and_expiry_drop_the_grant() {
         let hub = ToolsHub::new(Duration::from_millis(1), AuditLogger);
         let s = session("a");
-        let minted = hub.mint(&s).unwrap();
+        let c = comp("default");
+        let minted = hub.mint(&s, &c).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         let mut presented = SecretBytes::new(minted.plaintext.as_bytes().to_vec());
-        assert!(hub.verify(&s, &mut presented, "test").is_err());
+        assert!(hub.verify(&s, &c, &mut presented, "test").is_err());
 
         let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
-        let minted = hub.mint(&s).unwrap();
-        assert!(hub.revoke(&s, close_code::TOOLS_REVOKED));
-        assert!(!hub.revoke(&s, close_code::TOOLS_REVOKED));
+        let minted = hub.mint(&s, &c).unwrap();
+        assert!(hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
+        assert!(!hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
         let mut presented = SecretBytes::new(minted.plaintext.as_bytes().to_vec());
-        assert!(hub.verify(&s, &mut presented, "test").is_err());
+        assert!(hub.verify(&s, &c, &mut presented, "test").is_err());
     }
 
     #[test]
@@ -1216,8 +1659,9 @@ mod tests {
         let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
         let a = session("a");
         let b = session("b");
-        hub.mint(&a).unwrap();
-        hub.mint(&b).unwrap();
+        let c = comp("default");
+        hub.mint(&a, &c).unwrap();
+        hub.mint(&b, &c).unwrap();
         hub.issue_loopback_key(&a);
         hub.sweep(|name| name == &a);
         assert!(hub.summary().get("a").is_some());
@@ -1229,22 +1673,23 @@ mod tests {
     fn detached_status_names_the_last_detach_and_whether_to_wait() {
         let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
         let s = session("a");
+        let c = comp("default");
         let fresh = hub.detached_status(&s);
         assert_eq!(fresh["grant_pending"], json!(false));
         assert_eq!(fresh["last_detach_reason"], Value::Null);
 
-        hub.mint(&s).unwrap();
-        hub.record_detach(&s, close_code::LIVENESS_TIMEOUT);
+        hub.mint(&s, &c).unwrap();
+        hub.record_detach(&s, &c, close_code::LIVENESS_TIMEOUT);
         let liveness = hub.detached_status(&s);
         assert_eq!(liveness["grant_pending"], json!(true));
         assert_eq!(liveness["last_detach_reason"], json!("liveness_timeout"));
         assert_eq!(liveness["last_detach_close_code"], json!(4011));
         assert_eq!(liveness["hint"], json!(LIVENESS_HINT));
 
-        hub.record_detach(&s, 1000);
+        hub.record_detach(&s, &c, 1000);
         assert_eq!(hub.detached_status(&s)["hint"], json!(REDIAL_HINT));
 
-        hub.revoke(&s, close_code::TOOLS_REVOKED);
+        hub.revoke(&s, &c, close_code::TOOLS_REVOKED);
         let revoked = hub.detached_status(&s);
         assert_eq!(revoked["grant_pending"], json!(false));
         assert_eq!(revoked["last_detach_reason"], json!("revoked"));
@@ -1272,7 +1717,8 @@ mod tests {
     fn grant_store_holds_only_sha256_verifier_and_rejects_replayed_verifier() {
         let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
         let s = session("verifier-only");
-        let minted = hub.mint(&s).unwrap();
+        let c = comp("default");
+        let minted = hub.mint(&s, &c).unwrap();
         let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec()).unwrap();
         assert_eq!(secret.len(), 64);
         assert!(minted.verifier.starts_with("sha256:"));
@@ -1285,7 +1731,7 @@ mod tests {
 
         // Inspect the stored grant record directly: it contains only the SHA-256
         // digest, never the plaintext secret (or its raw hex-decoded bytes).
-        let stored_hash = hub.grants.lock().get(&s).unwrap().hash;
+        let stored_hash = hub.grants.lock().get(&(s.clone(), c.clone())).unwrap().hash;
         assert_eq!(stored_hash, expected_hash);
         assert_ne!(stored_hash.as_slice(), secret.as_bytes());
         assert_ne!(hex::encode(stored_hash), secret);
@@ -1310,7 +1756,7 @@ mod tests {
         assert_eq!(wrong_same_len.len(), secret.len());
         let mut presented = SecretBytes::new(wrong_same_len);
         assert!(matches!(
-            hub.verify(&s, &mut presented, "test"),
+            hub.verify(&s, &c, &mut presented, "test"),
             Err(Error::Unauthorized)
         ));
 
@@ -1318,7 +1764,7 @@ mod tests {
         // verifier record as a bearer secret must fail.
         let mut replay_prefixed = SecretBytes::new(minted.verifier.as_bytes().to_vec());
         assert!(matches!(
-            hub.verify(&s, &mut replay_prefixed, "test"),
+            hub.verify(&s, &c, &mut replay_prefixed, "test"),
             Err(Error::Unauthorized)
         ));
 
@@ -1326,19 +1772,19 @@ mod tests {
         assert_eq!(stored_hex.len(), secret.len());
         let mut replay_hex = SecretBytes::new(stored_hex.into_bytes());
         assert!(matches!(
-            hub.verify(&s, &mut replay_hex, "test"),
+            hub.verify(&s, &c, &mut replay_hex, "test"),
             Err(Error::Unauthorized)
         ));
 
         let mut replay_raw = SecretBytes::new(stored_hash.to_vec());
         assert!(matches!(
-            hub.verify(&s, &mut replay_raw, "test"),
+            hub.verify(&s, &c, &mut replay_raw, "test"),
             Err(Error::Unauthorized)
         ));
 
         // Positive control: the minted plaintext secret verifies.
         let mut valid = SecretBytes::new(secret.into_bytes());
-        hub.verify(&s, &mut valid, "test").unwrap();
+        hub.verify(&s, &c, &mut valid, "test").unwrap();
     }
 
     #[test]
@@ -1368,7 +1814,8 @@ mod tests {
         let (secret, verifier_hex) = tracing::subscriber::with_default(subscriber, || {
             let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
             let s = session("log-check");
-            let minted = hub.mint(&s).unwrap();
+            let c = comp("default");
+            let minted = hub.mint(&s, &c).unwrap();
             let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec()).unwrap();
             let verifier_hex = minted
                 .verifier
@@ -1379,11 +1826,13 @@ mod tests {
             let mut wrong = secret.as_bytes().to_vec();
             wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
             let mut presented_wrong = SecretBytes::new(wrong);
-            assert!(hub.verify(&s, &mut presented_wrong, "127.0.0.1").is_err());
+            assert!(hub
+                .verify(&s, &c, &mut presented_wrong, "127.0.0.1")
+                .is_err());
 
             let mut presented_ok = SecretBytes::new(secret.as_bytes().to_vec());
-            hub.verify(&s, &mut presented_ok, "127.0.0.1").unwrap();
-            assert!(hub.revoke(&s, close_code::TOOLS_REVOKED));
+            hub.verify(&s, &c, &mut presented_ok, "127.0.0.1").unwrap();
+            assert!(hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
             (secret, verifier_hex)
         });
 
@@ -1411,6 +1860,79 @@ mod tests {
         assert!(
             !logs.contains(&verifier_hex),
             "raw verifier digest leaked into logs: {logs}"
+        );
+    }
+
+    #[test]
+    fn computer_id_validation_and_multi_slot_grant_isolation() {
+        assert!(ComputerId::parse("mac-1").is_ok());
+        assert!(ComputerId::parse("MacBook_Pro-01").is_ok());
+        assert!(ComputerId::parse("").is_err());
+        assert!(ComputerId::parse("a__b").is_err());
+        assert!(ComputerId::parse("bad/path").is_err());
+        assert!(ComputerId::parse(&"x".repeat(65)).is_err());
+
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let s = session("multi");
+        let c1 = comp("mac-1");
+        let c2 = comp("mac-2");
+
+        let m1 = hub.mint(&s, &c1).unwrap();
+        let m2 = hub.mint(&s, &c2).unwrap();
+
+        // Cross-computer secret verification fails.
+        let mut p1 = SecretBytes::new(m1.plaintext.as_bytes().to_vec());
+        assert!(hub.verify(&s, &c2, &mut p1, "test").is_err());
+
+        // Revoking c1 leaves c2 intact.
+        assert!(hub.revoke(&s, &c1, close_code::TOOLS_REVOKED));
+        let mut p1_after = SecretBytes::new(m1.plaintext.as_bytes().to_vec());
+        assert!(hub.verify(&s, &c1, &mut p1_after, "test").is_err());
+        let mut p2 = SecretBytes::new(m2.plaintext.as_bytes().to_vec());
+        hub.verify(&s, &c2, &mut p2, "test").unwrap();
+
+        // Rate limiter throttles rapid same-slot attaches without affecting c2.
+        for _ in 0..ATTACH_RATE_LIMIT {
+            assert!(hub.check_attach_rate(&s, &c1).is_ok());
+        }
+        assert!(hub.check_attach_rate(&s, &c1).is_err());
+        assert!(hub.check_attach_rate(&s, &c2).is_ok());
+    }
+
+    #[tokio::test]
+    async fn call_with_timeout_bounds_full_undrained_queue() {
+        let (to_mac, _from_hub_undrained) = mpsc::channel::<Message>(TO_MAC_QUEUE);
+        for i in 0..TO_MAC_QUEUE {
+            to_mac
+                .try_send(Message::Text(format!("fill-{i}").into()))
+                .expect("queue has capacity");
+        }
+        let (close_tx, _close_rx) = watch::channel(false);
+        let attached = Attached {
+            session: session("full-q"),
+            computer: comp("mac-slow"),
+            peer: "127.0.0.1:0".into(),
+            since: Instant::now(),
+            to_mac,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            close_code: AtomicU64::new(0),
+            close_tx,
+            server_info: Mutex::new(None),
+        };
+        let start = Instant::now();
+        let res = attached
+            .call_with_timeout(
+                json!({"jsonrpc":"2.0","method":"tools/list"}),
+                Duration::from_millis(50),
+            )
+            .await;
+        assert_eq!(res, Err(CallError::Timeout));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "call_with_timeout blocked past timeout on full queue: {:?}",
+            start.elapsed()
         );
     }
 }

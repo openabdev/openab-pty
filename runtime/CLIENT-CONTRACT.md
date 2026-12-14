@@ -364,9 +364,9 @@ The rule that shaped it: **the pod initiates nothing.** The Mac dials in, the po
 stores only a hash, and the CLI talks to a loopback URL with no credential in it.
 
 ```
-  CLI in session S                  runtime                              Mac
-  POST $OPENAB_TOOLS_MCP_URL  ──►  mux by JSON-RPC id  ◄── WS /tools/attach/S ◄── dials in
-  (http://127.0.0.1:8091/mcp/S/<key>)                      Authorization: Bearer <secret>
+  CLI in session S                  runtime                              Mac(s)
+  POST $OPENAB_TOOLS_MCP_URL  ──►  mux by (S, computer_id) ◄── WS /tools/attach/S/{computer} ◄── dials in
+  (http://127.0.0.1:8091/mcp/S/<key>)                          Authorization: Bearer <secret>
 ```
 
 Three parties, three credentials, none shared:
@@ -384,21 +384,28 @@ every upgrade with `401`, and the mint endpoint returns `501`.
 ### 9.1 Admin: mint and revoke
 
 ```
-POST   /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin-session-token>
-       optional JSON: {"ttl_secs": 14400}
-DELETE /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin-session-token>
+POST   /admin/sessions/{session}/tools-attach            Authorization: Bearer <admin-session-token>
+       optional JSON: {"ttl_secs": 14400, "computer_id": "mac-1"}
+DELETE /admin/sessions/{session}/tools-attach/{computer} Authorization: Bearer <admin-session-token>
+DELETE /admin/sessions/{session}/tools-attach            Authorization: Bearer <admin-session-token>
+       optional query: ?all=true  |  ?computer_id=<id> (compat)
 ```
 
 `POST` → `201`:
 
 ```json
 { "session": "laptop",
+  "computer_id": "mac-1",
   "secret": "b1f0…64 lowercase hex…",
   "verifier": "sha256:…",
   "expires_in_secs": 14400,
   "ttl_secs": 14400,
-  "attach": "/tools/attach/laptop" }
+  "attach": "/tools/attach/laptop/mac-1" }
 ```
+
+- `computer_id` is optional (`[a-zA-Z0-9_-]{1,64}` without `__`). When omitted,
+  it defaults to `"default"` and `attach` is `"/tools/attach/{session}"`. Invalid
+  `computer_id` returns `400`.
 
 - `secret` is returned **once**. The runtime keeps only `verifier`. Hand the secret
   to the Mac; do not store it anywhere the runtime can see.
@@ -432,8 +439,16 @@ DELETE /admin/sessions/{session}/tools-attach       Authorization: Bearer <admin
   `detached_idle_ttl` can still end a detached session earlier.
 - `404` if the session does not exist; `501` if the plane is off.
 
-`DELETE` → `204` always (once the name parses). It drops the grant and closes any
-attached Mac with **`4010`**. Revoking nothing is not an error.
+`DELETE` → `204` once names parse (revoking nothing is not an error). It drops the
+grant(s) and closes any attached Mac(s) with **`4010`**:
+
+- `DELETE /admin/sessions/{session}/tools-attach/{computer}` revokes that
+  computer's slot (`400` if `computer` is invalid).
+- `DELETE /admin/sessions/{session}/tools-attach` with no selector preserves
+  legacy single-slot semantics and revokes **only** the `default` slot
+  (`?computer_id=...` is accepted as a compatibility shim).
+- `DELETE /admin/sessions/{session}/tools-attach?all=true` revokes **all** slots
+  for the session (`400` if combined with `computer_id`).
 
 `GET /admin/sessions` gains a `tools` object keyed by session:
 
@@ -442,12 +457,16 @@ attached Mac with **`4010`**. Revoking nothing is not an error.
                         "attached": true, "peer": "100.74.35.49:53102" } }
 ```
 
-### 9.2 The Mac: `GET /tools/attach/{session}`
+### 9.2 The Mac: `GET /tools/attach/{session}/{computer}` (legacy `GET /tools/attach/{session}`)
 
 WebSocket upgrade with `Authorization: Bearer <secret>`. Same anti-enumeration rule as `/pty`: a missing session,
-a wrong secret, an expired grant and a disabled plane are all an indistinguishable
+an invalid `computer_id`, a wrong secret, an expired grant and a disabled plane are all an indistinguishable
 `401`, counted against the same per-source upgrade throttle (`429` after five in
 a minute).
+
+In addition, each `(session, computer_id)` slot has a per-slot attach rate limit
+(5 attaches per 5 s window, 5 s cooldown) returning `429` with a ceil-rounded
+`Retry-After` header (`1..=5` s).
 
 Once upgraded, **the Mac is the MCP server and the runtime is its MCP client.**
 Text frames carry plain MCP JSON-RPC, no envelope:
@@ -489,8 +508,10 @@ Text frames carry plain MCP JSON-RPC, no envelope:
    runtime holds at most 64 requests in flight per session and answers the CLI
    with a JSON-RPC error after 120 s without your reply; you are not told.
 
-**One Mac per session.** A second upgrade for the same session **replaces** the
-first, which is closed with `4002`. A dialer that redials on disconnect therefore
+**One Mac per `(session, computer_id)` slot.** Multiple distinct `computer_id`s
+may attach to the same session simultaneously without evicting one another. A
+second upgrade for the **same** `(session, computer_id)` **replaces** the first,
+which is closed with `4002`. A dialer that redials on disconnect therefore
 converges instead of fighting an incumbent; this is deliberate, and the reason is
 in the 4a spike (openabdev/openab-pty#37): two dialers on one session produced 418
 failed attaches in minutes.
@@ -559,14 +580,24 @@ does not edit any CLI's config; whatever installs the CLI does that. Properties:
   cannot enumerate sessions. `GET /healthz` → `ok`.
 - `initialize` is answered **locally** by the runtime (`serverInfo.name`
   `openab-pty-tools`), attached or not, with `instructions` that say which.
-- `tools/list` returns the Mac's tools **plus** `instance_status`, a tool the
-  runtime answers itself. When nothing is attached the list is exactly
-  `[instance_status]` — not empty, not an error — so an agent can tell "no hands
-  were lent" from "the endpoint is broken".
+- `tools/list` aggregates all attached slots for the session concurrently (5 s
+  per-slot timeout so one hung Mac does not stall discovery of other slots)
+  **plus** `instance_status`, a tool the runtime answers itself. Tools from named
+  slots are prefixed `<computer>__<tool>`; tools from the `default` slot are
+  unprefixed unless a tool name contains `__`, in which case it is prefixed
+  `default__<tool>` to prevent cross-computer misrouting. When nothing is attached
+  the list is exactly `[instance_status]` — not empty, not an error — so an
+  agent can tell "no hands were lent" from "the endpoint is broken".
+- `tools/call <computer>__<tool>` routes `<tool>` to `<computer>`; unprefixed
+  tool names route to `default`. Unknown JSON-RPC methods forward to `default`
+  if attached, or return `-32601` when no `default` slot is attached.
 - `tools/call instance_status` →
-  `{"attached": true, "peer": …, "server": {serverInfo}, "grant_expires_in_secs": …}`
-  or, while nothing is attached,
-  `{"attached": false, "grant_pending": bool, "last_detach_reason": …, "last_detach_close_code": …, "last_detach_secs_ago": …, "hint": "…"}`.
+  - single `default` slot attached:
+    `{"attached": true, "session": …, "computer_id": "default", "peer": …, "attached_for_secs": …, "in_flight": …, "server": {serverInfo}, "grant_expires_in_secs": …}`
+  - multiple slots or a named slot attached:
+    `{"attached": true, "session": …, "computers": [{"attached": true, "session": …, "computer_id": …, "peer": …, "attached_for_secs": …, "in_flight": …, "server": {serverInfo}, "grant_expires_in_secs": …}, …], "peer": …, "server": …, "in_flight": …}` (top-level `peer`/`server`/`in_flight` kept for backward compatibility)
+  - nothing attached:
+    `{"attached": false, "session": …, "grant_pending": bool, "last_detach_reason": …, "last_detach_close_code": …, "last_detach_secs_ago": …, "hint": "…"}`.
   `last_detach_reason` is `null` (never detached) or one of `liveness_timeout`,
   `closed`, `revoked`, `ttl_expired` or `session_ended` (`closed`, code `1000`,
   covers both a clean close from the Mac and a socket that dropped without a close
@@ -712,8 +743,8 @@ never needs this ([#39](https://github.com/openabdev/openab-pty/issues/39)).
 
 ### 9.4 Minimum viable lender
 
-1. Operator: `POST /admin/sessions/{s}/tools-attach`, hand `secret` to the Mac.
-2. Mac: open `ws(s)://<runtime>/tools/attach/{s}` with `Authorization: Bearer <secret>`.
+1. Operator: `POST /admin/sessions/{s}/tools-attach` (optionally `{"computer_id": "mac-1"}`), hand `secret` to the Mac.
+2. Mac: open `ws(s)://<runtime>/tools/attach/{s}/{computer}` (or `/tools/attach/{s}` for `default`) with `Authorization: Bearer <secret>`.
 3. Mac: answer `initialize`, then serve `tools/list` / `tools/call` as an MCP server.
 4. Mac: on close 4001/4002/4004/4010, or a handshake status other than
    `101`/`2xx`/`429`/`5xx`, stop. On any other close (1000, 1006, 4006, 4011,
