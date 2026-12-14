@@ -61,7 +61,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Default lifetime when the mint request omits `ttl_secs`.
 pub const DEFAULT_TOOLS_ATTACH_TTL: Duration = Duration::from_secs(60 * 60);
@@ -117,6 +117,7 @@ const TO_MAC_QUEUE: usize = 64;
 struct Grant {
     hash: [u8; 32],
     expires_at: Instant,
+    epoch: u64,
 }
 
 /// Why a session's Mac last went away, kept so `instance_status` can tell an
@@ -159,6 +160,7 @@ pub struct Attached {
     next_id: AtomicU64,
     closed: AtomicBool,
     close_code: AtomicU64,
+    close_tx: watch::Sender<bool>,
     server_info: Mutex<Option<Value>>,
 }
 
@@ -175,6 +177,7 @@ impl Attached {
             code,
             reason: close_reason(code).into(),
         })));
+        let _ = self.close_tx.send(true);
         self.fail_pending();
     }
 
@@ -219,16 +222,24 @@ impl Attached {
         if let Some(object) = request.as_object_mut() {
             object.insert("id".into(), json!(id));
         }
-        if self
-            .to_mac
-            .send(Message::Text(request.to_string().into()))
-            .await
-            .is_err()
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(
+            deadline,
+            self.to_mac.send(Message::Text(request.to_string().into())),
+        )
+        .await
         {
-            self.pending.lock().remove(&id);
-            return Err(CallError::NotAttached);
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.pending.lock().remove(&id);
+                return Err(CallError::NotAttached);
+            }
+            Err(_) => {
+                self.pending.lock().remove(&id);
+                return Err(CallError::Timeout);
+            }
         }
-        match tokio::time::timeout(timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => Err(CallError::NotAttached),
             Err(_) => {
@@ -333,6 +344,9 @@ pub struct ToolsHub {
     /// Per-slot attach rate state to throttle duplicate `computer_id` takeover
     /// storms and prevent `TIME_WAIT` accumulation.
     attach_rate: Mutex<HashMap<SlotKey, AttachRateState>>,
+    next_epoch: AtomicU64,
+    has_post_verify_gate: AtomicBool,
+    post_verify_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     max_ttl: Duration,
     ping_interval: Duration,
     request_timeout: Duration,
@@ -350,6 +364,9 @@ impl ToolsHub {
             attached: Mutex::new(HashMap::new()),
             last_detach: Mutex::new(HashMap::new()),
             attach_rate: Mutex::new(HashMap::new()),
+            next_epoch: AtomicU64::new(1),
+            has_post_verify_gate: AtomicBool::new(false),
+            post_verify_gate: Mutex::new(None),
             max_ttl,
             ping_interval: PING_INTERVAL,
             request_timeout: REQUEST_TIMEOUT,
@@ -436,7 +453,15 @@ impl ToolsHub {
         let hash = sha256(&encoded);
         let expires_at = cap.map_or(now + ttl, |cap| (now + ttl).min(cap));
         let key = (session.clone(), computer.clone());
-        self.grants.lock().insert(key, Grant { hash, expires_at });
+        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        self.grants.lock().insert(
+            key,
+            Grant {
+                hash,
+                expires_at,
+                epoch,
+            },
+        );
         self.audit.record(
             AuditEvent::new(AuditKind::ToolsGrantMinted)
                 .session_name(session)
@@ -454,8 +479,11 @@ impl ToolsHub {
     /// `code`. Returns whether there was anything to revoke.
     pub fn revoke(&self, session: &SessionName, computer: &ComputerId, code: u16) -> bool {
         let key = (session.clone(), computer.clone());
-        let grant = self.grants.lock().remove(&key);
-        let attached = self.attached.lock().remove(&key);
+        let (grant, attached) = {
+            let mut grants = self.grants.lock();
+            let mut attached_map = self.attached.lock();
+            (grants.remove(&key), attached_map.remove(&key))
+        };
         if let Some(grant) = &grant {
             self.audit.record(
                 AuditEvent::new(AuditKind::ToolsGrantRevoked)
@@ -514,24 +542,26 @@ impl ToolsHub {
 
     /// Constant-time verification of a presented attach secret for
     /// `(session, computer)`. Erases the presented bytes before returning, as
-    /// [`crate::token`] does.
+    /// [`crate::token`] does. Returns the active grant's epoch so
+    /// [`Self::serve_attached`] can detect a concurrent revoke before install.
     pub fn verify(
         &self,
         session: &SessionName,
         computer: &ComputerId,
         presented: &mut SecretBytes,
         source: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let presented_hash = sha256(presented.as_bytes());
         presented.zeroize();
         let now = Instant::now();
         let key = (session.clone(), computer.clone());
         let mut grants = self.grants.lock();
-        let ok = grants.get(&key).is_some_and(|grant| {
-            grant.expires_at > now && bool::from(presented_hash.ct_eq(&grant.hash))
+        let epoch = grants.get(&key).and_then(|grant| {
+            (grant.expires_at > now && bool::from(presented_hash.ct_eq(&grant.hash)))
+                .then_some(grant.epoch)
         });
-        if ok {
-            return Ok(());
+        if let Some(epoch) = epoch {
+            return Ok(epoch);
         }
         if grants
             .get(&key)
@@ -657,20 +687,45 @@ impl ToolsHub {
         self.attach_rate.lock().retain(|(s, _), _| s != session);
     }
 
+    #[doc(hidden)]
+    pub fn arm_post_verify_gate(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.post_verify_gate.lock() = Some((entered_tx, release_rx));
+        self.has_post_verify_gate.store(true, Ordering::Release);
+        (entered_rx, release_tx)
+    }
+
+    #[doc(hidden)]
+    pub async fn wait_post_verify_gate(&self) {
+        if !self.has_post_verify_gate.load(Ordering::Acquire) {
+            return;
+        }
+        let gate = self.post_verify_gate.lock().take();
+        self.has_post_verify_gate.store(false, Ordering::Release);
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+    }
+
     // -- attach ----------------------------------------------------------------
 
-    /// Install a verified socket as `(session, computer)`. Any incumbent for
-    /// the SAME `(session, computer)` is evicted with `TAKEOVER`; different
+    /// Install a verified socket as `(session, computer)` if its grant epoch
+    /// is still active and unrevoked. Any incumbent for the SAME
+    /// `(session, computer)` is evicted with `TAKEOVER`; different
     /// `computer_id`s on the same session do not evict each other. Runs until
     /// the socket closes.
     pub async fn serve_attached(
         self: &Arc<Self>,
         session: SessionName,
         computer: ComputerId,
+        grant_epoch: u64,
         socket: WebSocket,
         peer: String,
     ) {
         let (to_mac, mut from_hub) = mpsc::channel::<Message>(TO_MAC_QUEUE);
+        let (close_tx, mut close_rx) = watch::channel(false);
         let attached = Arc::new(Attached {
             session: session.clone(),
             computer: computer.clone(),
@@ -681,10 +736,41 @@ impl ToolsHub {
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             close_code: AtomicU64::new(0),
+            close_tx,
             server_info: Mutex::new(None),
         });
         let key = (session.clone(), computer.clone());
-        let evicted = self.attached.lock().insert(key.clone(), attached.clone());
+        let (grant_valid, evicted) = {
+            let now = Instant::now();
+            let grants = self.grants.lock();
+            let valid = grants
+                .get(&key)
+                .is_some_and(|g| g.expires_at > now && g.epoch == grant_epoch);
+            if !valid {
+                (false, None)
+            } else {
+                let evicted = self.attached.lock().insert(key.clone(), attached.clone());
+                (true, evicted)
+            }
+        };
+        if !grant_valid {
+            tracing::info!(
+                %session,
+                %computer,
+                "tools attach lost race against grant revoke or expiry before install"
+            );
+            let (mut sink, _) = socket.split();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                sink.send(Message::Close(Some(CloseFrame {
+                    code: close_code::TOOLS_REVOKED,
+                    reason: close_reason(close_code::TOOLS_REVOKED).into(),
+                }))),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;
+            return;
+        }
         if let Some(incumbent) = evicted {
             tracing::info!(%session, %computer, "tools attach replaced an incumbent Mac");
             incumbent.close(close_code::TAKEOVER);
@@ -697,17 +783,55 @@ impl ToolsHub {
         );
 
         let (mut sink, mut stream) = socket.split();
-        let writer = tokio::spawn(async move {
-            while let Some(message) = from_hub.recv().await {
+        let mut writer_close_rx = attached.close_tx.subscribe();
+        let writer_attached = attached.clone();
+        let mut writer = tokio::spawn(async move {
+            let mut sent_close = false;
+            loop {
+                if *writer_close_rx.borrow() {
+                    break;
+                }
+                let next_msg = tokio::select! {
+                    biased;
+                    _ = writer_close_rx.changed() => {
+                        if *writer_close_rx.borrow() {
+                            None
+                        } else {
+                            continue;
+                        }
+                    }
+                    msg = from_hub.recv() => msg,
+                };
+                let Some(message) = next_msg else {
+                    break;
+                };
                 let closing = matches!(message, Message::Close(_));
-                if sink.send(message).await.is_err() {
+                if tokio::time::timeout(Duration::from_secs(2), sink.send(message))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    sent_close = true;
                     break;
                 }
                 if closing {
+                    sent_close = true;
                     break;
                 }
             }
-            let _ = sink.close().await;
+            if !sent_close && writer_attached.is_closed() {
+                let code = writer_attached.close_code.load(Ordering::Acquire) as u16;
+                if code != 0 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        sink.send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: close_reason(code).into(),
+                        }))),
+                    )
+                    .await;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(500), sink.close()).await;
         });
 
         // The runtime is the MCP client on this socket: handshake with the Mac so
@@ -747,6 +871,9 @@ impl ToolsHub {
         ping.tick().await;
         let mut missed: u32 = 0;
         loop {
+            if *close_rx.borrow() {
+                break;
+            }
             tokio::select! {
                 frame = stream.next() => {
                     let Some(Ok(frame)) = frame else { break };
@@ -765,6 +892,11 @@ impl ToolsHub {
                         }
                         Message::Pong(_) => {}
                         Message::Close(_) => break,
+                    }
+                }
+                _ = close_rx.changed() => {
+                    if *close_rx.borrow() {
+                        break;
                     }
                 }
                 _ = ping.tick() => {
@@ -804,7 +936,12 @@ impl ToolsHub {
                 self.record_detach(&session, &computer, code);
             }
         }
-        let _ = writer.await;
+        if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+        }
         self.audit.record(
             AuditEvent::new(AuditKind::ToolsDetach)
                 .session_name(&session)
@@ -854,26 +991,16 @@ impl ToolsHub {
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "tools/list" => Some(self.tools_list(session, id, request).await),
             "tools/call" => Some(self.tools_call(session, id, request).await),
-            _ => {
-                let target = self
-                    .attached_for(session, &ComputerId::default_slot())
-                    .or_else(|| {
-                        self.attached_for_session(session)
-                            .into_iter()
-                            .next()
-                            .map(|(_, a)| a)
-                    });
-                match target {
-                    Some(attached) => Some(
-                        forward_with_timeout(&attached, id, request, self.request_timeout).await,
-                    ),
-                    None => Some(rpc_error(
-                        id,
-                        -32601,
-                        "method not available: no Mac is attached to this session",
-                    )),
+            _ => match self.attached_for(session, &ComputerId::default_slot()) {
+                Some(attached) => {
+                    Some(forward_with_timeout(&attached, id, request, self.request_timeout).await)
                 }
-            }
+                None => Some(rpc_error(
+                    id,
+                    -32601,
+                    "method not available: no default Mac is attached to this session",
+                )),
+            },
         }
     }
 
@@ -947,7 +1074,7 @@ impl ToolsHub {
                 if tool_name == STATUS_TOOL {
                     continue;
                 }
-                if !computer.is_default() {
+                if !computer.is_default() || tool_name.contains("__") {
                     let prefixed = format!("{}__{}", computer.as_str(), tool_name);
                     if let Some(obj) = tool.as_object_mut() {
                         obj.insert("name".into(), Value::String(prefixed));
@@ -1247,7 +1374,7 @@ pub fn detach_reason(code: u16) -> &'static str {
 }
 
 /// What an agent is told while a grant is valid but no socket is attached.
-const REDIAL_HINT: &str = "No Mac is attached right now, but its grant is still valid: the Mac redials on its own, normally within 30 s. Wait, call instance_status again, then retry; ask the human to lend it again only if it stays detached for several minutes.";
+pub const REDIAL_HINT: &str = "No Mac is attached right now, but its grant is still valid: the Mac redials on its own, normally within 30 s. Wait, call instance_status again, then retry; ask the human to lend it again only if it stays detached for several minutes.";
 /// Same, after the runtime closed a Mac that stopped answering pings.
 const LIVENESS_HINT: &str = "Liveness timeout: the Mac stopped answering pings (usually because one tool call blocked it for over a minute) and the runtime closed the socket. The grant is still valid and the Mac redials on its own, normally within 30 s. Wait, call instance_status again, then retry; keep each call short and start long work as a background job (e.g. exec_start) instead of blocking in one call.";
 
@@ -1768,5 +1895,42 @@ mod tests {
         }
         assert!(hub.check_attach_rate(&s, &c1).is_err());
         assert!(hub.check_attach_rate(&s, &c2).is_ok());
+    }
+
+    #[tokio::test]
+    async fn call_with_timeout_bounds_full_undrained_queue() {
+        let (to_mac, _from_hub_undrained) = mpsc::channel::<Message>(TO_MAC_QUEUE);
+        for i in 0..TO_MAC_QUEUE {
+            to_mac
+                .try_send(Message::Text(format!("fill-{i}").into()))
+                .expect("queue has capacity");
+        }
+        let (close_tx, _close_rx) = watch::channel(false);
+        let attached = Attached {
+            session: session("full-q"),
+            computer: comp("mac-slow"),
+            peer: "127.0.0.1:0".into(),
+            since: Instant::now(),
+            to_mac,
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            close_code: AtomicU64::new(0),
+            close_tx,
+            server_info: Mutex::new(None),
+        };
+        let start = Instant::now();
+        let res = attached
+            .call_with_timeout(
+                json!({"jsonrpc":"2.0","method":"tools/list"}),
+                Duration::from_millis(50),
+            )
+            .await;
+        assert_eq!(res, Err(CallError::Timeout));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "call_with_timeout blocked past timeout on full queue: {:?}",
+            start.elapsed()
+        );
     }
 }

@@ -638,7 +638,7 @@ async fn attach(
         AbuseMetrics::bump(&state.abuse.upgrade_bans);
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            [("retry-after", retry_after.as_secs().max(1).to_string())],
+            [("retry-after", retry_after_secs(retry_after))],
         )
             .into_response();
     }
@@ -1429,7 +1429,7 @@ async fn tools_attach(
             AbuseMetrics::bump(&state.abuse.upgrade_bans);
             return (
                 StatusCode::TOO_MANY_REQUESTS,
-                [("retry-after", retry_after.as_secs().max(1).to_string())],
+                [("retry-after", retry_after_secs(retry_after))],
             )
                 .into_response();
         }
@@ -1455,7 +1455,7 @@ async fn tools_attach_inner(
         AbuseMetrics::bump(&state.abuse.upgrade_bans);
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            [("retry-after", retry_after.as_secs().max(1).to_string())],
+            [("retry-after", retry_after_secs(retry_after))],
         )
             .into_response();
     }
@@ -1493,19 +1493,19 @@ async fn tools_attach_inner(
     }
     let mut presented = SecretBytes::from_slice(token.as_bytes());
     let peer_label = peer.to_string();
-    if state
+    let Ok(grant_epoch) = state
         .tools
         .verify(&name, &computer_id, &mut presented, &peer_label)
-        .is_err()
-    {
+    else {
         return rejected(&state);
-    }
+    };
+    state.tools.wait_post_verify_gate().await;
     state.upgrades.on_success(source);
     if let Err(retry_after) = state.tools.check_attach_rate(&name, &computer_id) {
         AbuseMetrics::bump(&state.abuse.upgrade_bans);
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            [("retry-after", retry_after.as_secs().max(1).to_string())],
+            [("retry-after", retry_after_secs(retry_after))],
         )
             .into_response();
     }
@@ -1514,7 +1514,7 @@ async fn tools_attach_inner(
         .max_message_size(tools::MAX_MAC_FRAME_BYTES)
         .max_frame_size(tools::MAX_MAC_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
-            hub.serve_attached(name, computer_id, socket, peer_label)
+            hub.serve_attached(name, computer_id, grant_epoch, socket, peer_label)
                 .await;
         })
 }
@@ -1677,20 +1677,28 @@ async fn admin_tools_mint(
 #[derive(Debug, Default, Deserialize)]
 struct ToolsRevokeParams {
     computer_id: Option<String>,
+    all: Option<bool>,
+}
+
+fn retry_after_secs(d: Duration) -> String {
+    let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+    secs.max(1).to_string()
 }
 
 /// `DELETE /admin/sessions/{session}/tools-attach` — drop the grant and close
-/// any attached Mac with `TOOLS_REVOKED`. When `computer_id` is supplied (via
-/// query `?computer_id=...` or JSON body `{"computer_id": "..."}`), only that
-/// computer's slot is revoked; when omitted, all slots for the session are
-/// revoked. 204 either way once names parse.
+/// any attached Mac with `TOOLS_REVOKED`.
+///
+/// - `?all=true` revokes every slot for the session.
+/// - `?computer_id=...` revokes only that computer's slot (compat shim; prefer
+///   `DELETE /admin/sessions/{session}/tools-attach/{computer}`).
+/// - No selector preserves legacy single-computer semantics and revokes ONLY
+///   the `default` slot.
 async fn admin_tools_revoke(
     State(state): State<Arc<AppState>>,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
     Path(session): Path<String>,
     Query(query): Query<ToolsRevokeParams>,
     headers: HeaderMap,
-    body: Option<Json<ToolsRevokeParams>>,
 ) -> Response {
     if let Err(failure) = admin_gate(&state, &headers, &peer) {
         return admin_failure_response(failure);
@@ -1699,10 +1707,18 @@ async fn admin_tools_revoke(
         Ok(name) => name,
         Err(error) => return error_response(&error),
     };
-    let raw_computer = query
-        .computer_id
-        .or_else(|| body.and_then(|Json(b)| b.computer_id));
-    match raw_computer {
+    if query.all == Some(true) {
+        if query.computer_id.is_some() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "cannot combine all=true with computer_id" })),
+            )
+                .into_response();
+        }
+        state.tools.revoke_session(&name, close_code::TOOLS_REVOKED);
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    match query.computer_id {
         Some(raw) => match ComputerId::parse(&raw) {
             Ok(computer) => {
                 state
@@ -1712,7 +1728,11 @@ async fn admin_tools_revoke(
             Err(error) => return error_response(&error),
         },
         None => {
-            state.tools.revoke_session(&name, close_code::TOOLS_REVOKED);
+            state.tools.revoke(
+                &name,
+                &ComputerId::default_slot(),
+                close_code::TOOLS_REVOKED,
+            );
         }
     }
     StatusCode::NO_CONTENT.into_response()
