@@ -2515,6 +2515,13 @@ mod tests {
             None
         );
 
+        // Expired grant with matching epoch: dialer gets standard TOOLS_REVOKED close reason.
+        let expired_now = Instant::now() + Duration::from_secs(120);
+        assert_eq!(
+            ToolsHub::attach_reject_reason(hub.grants.lock().get(&key), epoch_v1, expired_now),
+            Some(close_reason(close_code::TOOLS_REVOKED))
+        );
+
         // Rotation bumps epoch: stale v1 dialer gets rotation-specific close reason.
         let _ = hub.mint(&s, &c);
         assert_eq!(
