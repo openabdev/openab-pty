@@ -1,0 +1,92 @@
+name: Runtime macOS self-hosted dispatcher
+
+# Security:
+# Runs on pull_request_target so dispatcher logic comes strictly from the base branch
+# (never PR-controlled code), does not check out the PR head, verifies Gate A, and
+# dispatches runtime-selfhosted.yml bound to the PR's current head SHA.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  actions: write
+  statuses: write
+
+jobs:
+  dispatch:
+    name: Gate A check & dispatch self-hosted Runtime macOS
+    if: >-
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled' && !contains(github.event.pull_request.labels.*.name, 'ci-hosted'))
+      || (github.event.action == 'labeled' && github.event.label.name == 'ci-selfhosted')
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'ci-hosted' && !contains(github.event.pull_request.labels.*.name, 'ci-hosted'))
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enforce Gate A and dispatch bound to head SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Fail-fast pre-filter; Python gate_a_eligible / verify_dispatch_pr in runtime_watchdog.py is authoritative.
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::notice::Gate A refused: fork PR ($HEAD_REPO != $REPO)"
+            exit 0
+          fi
+          case "$AUTHOR_ASSOC" in
+            OWNER|MEMBER|COLLABORATOR) ;;
+            *)
+              echo "::notice::Gate A refused: author_association=$AUTHOR_ASSOC"
+              exit 0
+              ;;
+          esac
+          gh workflow run runtime-selfhosted.yml \
+            --repo "$REPO" \
+            --ref main \
+            -f pr_number="$PR_NUMBER" \
+            -f head_sha="$HEAD_SHA"
+          gh api "repos/${REPO}/statuses/${HEAD_SHA}" \
+            -f state="pending" \
+            -f context="CI/Runtime macOS (self-hosted)" \
+            -f description="Dispatched self-hosted Tart runner" \
+            -f target_url="${{ github.server_url }}/${REPO}/actions/workflows/runtime-selfhosted.yml"
+          echo "Dispatched runtime-selfhosted.yml for PR #${PR_NUMBER} at ${HEAD_SHA}"
+
+  dispatch-hosted:
+    name: Dispatch hosted Runtime macOS fallback on ci-hosted label
+    if: github.event.action == 'labeled' && github.event.label.name == 'ci-hosted'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Enforce Gate A and dispatch hosted Runtime macOS bound to head SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Fail-fast pre-filter; Python gate_a_eligible / verify_hosted_pr in runtime_watchdog.py is authoritative.
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::notice::Gate A refused: fork PR ($HEAD_REPO != $REPO)"
+            exit 0
+          fi
+          case "$AUTHOR_ASSOC" in
+            OWNER|MEMBER|COLLABORATOR) ;;
+            *)
+              echo "::notice::Gate A refused: author_association=$AUTHOR_ASSOC"
+              exit 0
+              ;;
+          esac
+          gh workflow run runtime-hosted-fallback.yml \
+            --repo "$REPO" \
+            --ref main \
+            -f pr_number="$PR_NUMBER" \
+            -f head_sha="$HEAD_SHA"
+          echo "Dispatched runtime-hosted-fallback.yml for PR #${PR_NUMBER} at ${HEAD_SHA}"

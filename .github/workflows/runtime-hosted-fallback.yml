@@ -1,0 +1,112 @@
+name: Runtime macOS (hosted fallback)
+run-name: "Runtime hosted fallback PR #${{ inputs.pr_number }} (${{ inputs.head_sha }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number"
+        required: true
+        type: string
+      head_sha:
+        description: "Exact PR head commit SHA to build and test"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-hosted-fallback-${{ inputs.pr_number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Re-verify Gate A & SHA binding
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify PR eligibility and exact head SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/runtime_watchdog.py verify-hosted \
+            --repo "$REPO" \
+            --pr "$PR_NUMBER" \
+            --sha "$HEAD_SHA"
+
+  runtime-hosted:
+    name: Runtime macOS (hosted macos-15)
+    needs: gate
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: runtime
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: runtime
+      - run: cargo check --locked --all-targets
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: long idle and absolute TTL tests
+        run: |
+          log="$RUNNER_TEMP/long-ttl.log"
+          cargo test --locked long_ttl_ > "$log" 2>&1 || { cat "$log"; exit 1; }
+          cat "$log"
+          grep -qE 'test result: ok\. [1-9][0-9]* passed' "$log"
+      - run: cargo test --locked -- --ignored --test-threads=1
+      - run: cargo fmt --check
+
+  report:
+    name: Post hosted fallback result to PR
+    needs: [gate, runtime-hosted]
+    if: ${{ !cancelled() && needs.gate.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Publish commit status & PR comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JOB_RESULT: ${{ needs.runtime-hosted.result }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          set -euo pipefail
+          if [ "$JOB_RESULT" = "success" ]; then
+            STATE="success"
+            DESC="Passed on hosted macos-15 fallback runner"
+          else
+            STATE="failure"
+            DESC="Failed on hosted macos-15 fallback runner"
+          fi
+          gh api "repos/${{ github.repository }}/statuses/${HEAD_SHA}" \
+            -f state="$STATE" \
+            -f context="CI/Runtime macOS (hosted fallback)" \
+            -f description="$DESC" \
+            -f target_url="$RUN_URL"
+          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" \
+            --body "Hosted macOS fallback runner (\`${HEAD_SHA:0:7}\`): **${JOB_RESULT}** — ${RUN_URL}"
