@@ -2289,18 +2289,125 @@ async fn legacy_delete_without_selector_revokes_only_default_slot() {
 #[tokio::test]
 #[ignore = "binds sockets and spawns a PTY child"]
 async fn unknown_method_without_default_slot_returns_deterministic_method_not_found() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn fake_mac_counting_unknown(
+        url: String,
+        secret: &str,
+        label: &str,
+        unknown_count: Arc<AtomicUsize>,
+    ) -> Result<tokio::task::JoinHandle<u16>, u16> {
+        let label = label.to_owned();
+        let mut socket = ws_connect(&url, ("authorization", format!("Bearer {secret}"))).await?;
+        Ok(tokio::spawn(async move {
+            loop {
+                let message = match tokio::time::timeout(IO_TIMEOUT, socket.next()).await {
+                    Ok(Some(Ok(msg))) => msg,
+                    Ok(Some(Err(_))) | Ok(None) => return 1006,
+                    Err(_) => return 0,
+                };
+                let text = match message {
+                    tungstenite::Message::Text(text) => text.to_string(),
+                    tungstenite::Message::Close(Some(frame)) => return frame.code.into(),
+                    tungstenite::Message::Close(None) => return 1005,
+                    tungstenite::Message::Ping(payload) => {
+                        let _ = socket.send(tungstenite::Message::Pong(payload)).await;
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let request: Value = serde_json::from_str(&text).unwrap();
+                let Some(id) = request.get("id").cloned() else {
+                    continue;
+                };
+                let method = request["method"].as_str().unwrap_or_default();
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "fake-mac", "version": label }
+                    }),
+                    "tools/list" => json!({ "tools": [
+                        { "name": "sys_info", "description": "who am I", "inputSchema": { "type": "object" } }
+                    ]}),
+                    "tools/call" => {
+                        let name = request["params"]["name"].as_str().unwrap_or_default();
+                        let text = format!("{label}:{name}");
+                        json!({ "content": [{ "type": "text", "text": text }], "isError": false })
+                    }
+                    _ => {
+                        unknown_count.fetch_add(1, Ordering::SeqCst);
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32099, "message": "fake-mac-unknown" }
+                        });
+                        let _ = socket
+                            .send(tungstenite::Message::Text(reply.to_string().into()))
+                            .await;
+                        continue;
+                    }
+                };
+                let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                if socket
+                    .send(tungstenite::Message::Text(reply.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return 1006;
+                }
+            }
+        }))
+    }
+
     let h = Harness::start(Duration::from_secs(60)).await;
     let token = h.create("unkmeth").await;
     let url = h.shell_tools_url("unkmeth", &token).await;
 
     let secret_a = h.mint_tools_for("unkmeth", "mac-a").await;
     let secret_b = h.mint_tools_for("unkmeth", "mac-b").await;
-    let mac_a = fake_mac_for(h.addr, "unkmeth", "mac-a", &secret_a, "alpha")
-        .await
-        .expect("mac-a");
-    let mac_b = fake_mac_for(h.addr, "unkmeth", "mac-b", &secret_b, "bravo")
-        .await
-        .expect("mac-b");
+    let count_a = Arc::new(AtomicUsize::new(0));
+    let count_b = Arc::new(AtomicUsize::new(0));
+    let mac_a = fake_mac_counting_unknown(
+        format!("ws://{}/tools/attach/unkmeth/mac-a", h.addr),
+        &secret_a,
+        "alpha",
+        Arc::clone(&count_a),
+    )
+    .await
+    .expect("mac-a");
+    let mac_b = fake_mac_counting_unknown(
+        format!("ws://{}/tools/attach/unkmeth/mac-b", h.addr),
+        &secret_b,
+        "bravo",
+        Arc::clone(&count_b),
+    )
+    .await
+    .expect("mac-b");
+
+    // Wait until both named slots are installed and visible in tools/list.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, list) = mcp_post(
+            &url,
+            json!({"jsonrpc":"2.0","id":100,"method":"tools/list"}),
+        )
+        .await;
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        if names.contains(&"mac-a__sys_info") && names.contains(&"mac-b__sys_info") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for both mac-a__sys_info and mac-b__sys_info: {names:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     let (_, r1) = mcp_post(
         &url,
@@ -2312,8 +2419,32 @@ async fn unknown_method_without_default_slot_returns_deterministic_method_not_fo
         json!({"jsonrpc":"2.0","id":2,"method":"resources/list"}),
     )
     .await;
-    assert_eq!(r1["error"]["code"], json!(-32601));
-    assert_eq!(r2["error"]["code"], json!(-32601));
+    assert_eq!(r1["error"]["code"], json!(-32601), "r1: {r1}");
+    assert_eq!(r2["error"]["code"], json!(-32601), "r2: {r2}");
+    assert!(
+        r1["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no computer is selected or attached to this session"),
+        "unexpected r1 message: {r1}"
+    );
+    assert!(
+        r2["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no computer is selected or attached to this session"),
+        "unexpected r2 message: {r2}"
+    );
+    assert_eq!(
+        count_a.load(Ordering::SeqCst),
+        0,
+        "mac-a should not receive unknown method"
+    );
+    assert_eq!(
+        count_b.load(Ordering::SeqCst),
+        0,
+        "mac-b should not receive unknown method"
+    );
 
     h.admin(
         "DELETE",
