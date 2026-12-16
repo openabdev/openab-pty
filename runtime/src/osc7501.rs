@@ -9,8 +9,8 @@
 //!   - `ESC` = `0x1b`, `]` = `0x5d`, `;` = `0x3b`.
 //!   - `<terminator>` is either `BEL` (`0x07`) or `ST` (`ESC \`, i.e. `0x1b 0x5c`).
 //!   - `CAN` (`0x18`) and `SUB` (`0x1a`) abort an in-progress sequence.
-//!   - Any other `ESC` inside the body (not followed by `\`) aborts the
-//!     in-progress sequence as truncated; if followed by `]`, a new OSC
+//!   - Any other `ESC` inside a non-oversized body (not followed by `\`) aborts
+//!     the in-progress sequence as truncated; if followed by `]`, a new OSC
 //!     sequence begins immediately.
 //!   - An `ESC` inside the `7501;` prefix (`OscPrefix`) aborts the prefix by
 //!     transitioning to `IgnoreOscEsc`, which terminates on `\` (`ST`),
@@ -22,7 +22,11 @@
 //!   - Total `;`-separated `vte` params must be `< 16`, so `body` may contain at
 //!     most [`MAX_BODY_SEMICOLONS`] (13) `;` bytes.
 //!   - Any sequence reaching either bound is discarded as a whole when its
-//!     terminator arrives.
+//!     terminator arrives. Once a 7501 body exceeds the byte bound, the runtime
+//!     ignores all bytes through the sequence terminator/abort byte; embedded
+//!     `ESC ] 7501` sequences inside the oversized body do not restart parsing.
+//!     This is deliberately stricter than Shepherd/vte's generic `ESC`
+//!     resynchronisation.
 //! - Body fields: split on `:` into `key=value` fields, splitting each field at
 //!   its first `=`.
 //!   - Fields containing non-ASCII bytes or no `=` are ignored.

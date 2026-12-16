@@ -893,7 +893,11 @@ no Shepherd automation credential, and no PTY write path):
   - Matches shepherd's `vte` truncation bounds: sequences with `>= 16`
     `;`-separated params (i.e. `> 13` `;` bytes in `<body>`) or `>= 1023` total
     param+separator bytes (i.e. `<body>` `> 1017` bytes) are discarded as a
-    whole without changing state, as are truncated or malformed sequences.
+    whole without changing state, as are truncated or malformed sequences. Once
+    a 7501 body exceeds the byte bound, the runtime ignores all bytes through
+    the sequence terminator/abort byte; embedded `ESC ] 7501` sequences inside
+    the oversized body do not restart parsing. This is deliberately stricter
+    than Shepherd/vte's generic `ESC` resynchronisation.
   - `<body>` splits on `:` into ASCII `key=value` fields (split at the first
     `=`). `state` is required; unknown keys are ignored; the first occurrence of
     a key wins.
