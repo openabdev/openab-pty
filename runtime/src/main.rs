@@ -167,6 +167,10 @@ fn validate_only(path: &PathBuf) -> Result<()> {
                 "  kill_domain_tier        = {}",
                 projection.kill_domain_requirement.as_config_value()
             );
+            if !projection.acp_socket.is_empty() {
+                println!("  acp_socket              = {}", projection.acp_socket);
+                println!("  acp_max_agents          = {}", projection.acp_max_agents);
+            }
             if let Ok(verifier) = parse_verifier_hash(&projection.admin_credential_hash) {
                 println!(
                     "  admin_verifier          = {}",
@@ -285,24 +289,61 @@ async fn run(
         tools_list_mode: projection.tools_list_mode,
     };
     let tools_listen = projection.tools_listen.clone();
+    let acp_socket = projection.acp_socket.clone();
+    let acp_argv = projection.acp_argv.clone();
+    let acp_max_agents = projection.acp_max_agents;
 
     let manager = SessionManager::new(projection, policy, tokens, audit.clone(), kill, spawner)
         .map_err(|error| anyhow::anyhow!("{error}"))
         .context("session manager")?;
 
-    // (4) Bind behind the fail-closed guard.
-    let listener = server::bind(&listen, &admin_hash, tls_terminated_upstream)
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let local = listener
-        .local_addr()
-        .map(|addr| addr.to_string())
-        .unwrap_or_else(|_| listen.clone());
-    tracing::info!(
-        listen = %local,
-        tls_terminated_upstream,
-        "openab-pty listening: GET /pty/{{session}} attaches, /admin/* is the whole admin plane"
-    );
+    // (4) Bind behind the fail-closed guard. `listen` may be empty when
+    // `acp_socket` is configured (agent-only container).
+    let listener = if listen.is_empty() {
+        tracing::info!("PTY listener disabled (listen is empty; ACP socket mode only)");
+        None
+    } else {
+        let listener = server::bind(&listen, &admin_hash, tls_terminated_upstream)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let local = listener
+            .local_addr()
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|_| listen.clone());
+        tracing::info!(
+            listen = %local,
+            tls_terminated_upstream,
+            "openab-pty listening: GET /pty/{{session}} attaches, /admin/* is the whole admin plane"
+        );
+        Some(listener)
+    };
+
+    // Optional ACP Unix socket broker (#83).
+    #[cfg(unix)]
+    let acp_bound = if acp_socket.is_empty() {
+        None
+    } else {
+        let path = PathBuf::from(&acp_socket);
+        let acp_listener = openab_pty::acp::bind_acp_socket(&path)
+            .map_err(|error| anyhow::anyhow!("{error}"))
+            .with_context(|| format!("binding ACP socket at {}", path.display()))?;
+        let broker = Arc::new(openab_pty::acp::AcpBroker::new(
+            openab_pty::acp::AcpBrokerConfig::new(path.clone(), acp_argv, acp_max_agents),
+            audit.clone(),
+        ));
+        tracing::info!(
+            acp_socket = %path.display(),
+            acp_max_agents,
+            "ACP unix socket broker listening"
+        );
+        Some((broker, acp_listener))
+    };
+    #[cfg(not(unix))]
+    let acp_bound: Option<()> = if acp_socket.is_empty() {
+        None
+    } else {
+        bail!("acp_socket is only supported on Unix targets");
+    };
 
     // Loopback-only, re-checked on the bound address. Disabled unless configured:
     // an unauthenticated surface is not something to enable by default.
@@ -342,10 +383,46 @@ async fn run(
     }
 
     // (6) Serve.
-    let state = AppState::new(manager, verifier, admin, audit, server_config);
-    server::serve_with_tools(state, listener, tools_listener, shutdown_signal())
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let pty_fut = async {
+        if let Some(listener) = listener {
+            let state = AppState::new(manager, verifier, admin, audit, server_config);
+            let mut rx = shutdown_rx.clone();
+            server::serve_with_tools(state, listener, tools_listener, async move {
+                let _ = rx.wait_for(|&v| v).await;
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+        } else {
+            Ok(())
+        }
+    };
+
+    #[cfg(unix)]
+    let acp_fut = async {
+        if let Some((broker, acp_listener)) = acp_bound {
+            let mut rx = shutdown_rx.clone();
+            openab_pty::acp::serve_acp(broker, acp_listener, async move {
+                let _ = rx.wait_for(|&v| v).await;
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))
+        } else {
+            Ok(())
+        }
+    };
+    #[cfg(not(unix))]
+    let acp_fut = async {
+        let _ = acp_bound;
+        Ok::<(), anyhow::Error>(())
+    };
+
+    tokio::try_join!(pty_fut, acp_fut)?;
     tracing::info!("openab-pty stopped");
     Ok(())
 }

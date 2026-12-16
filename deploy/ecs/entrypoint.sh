@@ -28,16 +28,25 @@ PTY_BIN="${OPENAB_PTY_BIN:-/usr/local/bin/openab-pty}"
 
 for var in PTY_LISTEN PTY_COMMAND PTY_ABSOLUTE_TTL PTY_IDLE_TTL PTY_TOKEN_TTL \
            PTY_ADMIN_HASH PTY_SEED_DIR PTY_CONFIG_DIR PTY_TOOLS_LISTEN PTY_TOOLS_ATTACH_TTL \
-           PTY_TOOLS_ATTACH_TTL_CEILING PTY_ADMIN_SESSION_TTL; do
+           PTY_TOOLS_ATTACH_TTL_CEILING PTY_ADMIN_SESSION_TTL PTY_ACP_SOCKET; do
     case ${!var:-} in
         *'"'* | *'\'* | *$'\n'*)
             die "$var must not contain a quote, backslash or newline: it is interpolated into config.toml" ;;
     esac
 done
 
-for var in PTY_MAX_SESSIONS PTY_SCROLLBACK_KIB; do
+PTY_ACP_MAX_AGENTS="${PTY_ACP_MAX_AGENTS:-2}"
+for var in PTY_MAX_SESSIONS PTY_SCROLLBACK_KIB PTY_ACP_MAX_AGENTS; do
     [[ ${!var:-} =~ ^[0-9]+$ ]] || die "$var must be a bare non-negative integer, got: ${!var:-}"
 done
+
+PTY_ACP_ARGV="${PTY_ACP_ARGV:-[]}"
+case "$PTY_ACP_ARGV" in
+    *$'
+'*) die "PTY_ACP_ARGV must be a single-line JSON array" ;;
+    \[*\]) : ;;
+    *) die "PTY_ACP_ARGV must be a JSON array, e.g. ["kiro-cli","acp"]" ;;
+esac
 
 PTY_FILTER_TERMINAL_RESPONSES="${PTY_FILTER_TERMINAL_RESPONSES:-true}"
 case "$PTY_FILTER_TERMINAL_RESPONSES" in
@@ -63,7 +72,7 @@ umask 077
 cat > "$CONFIG" <<EOF
 [pty]
 enabled = true
-listen = "${PTY_LISTEN}"
+listen = "${PTY_LISTEN:-}"
 tls_terminated_upstream = false
 command = "${PTY_COMMAND}"
 max_sessions = ${PTY_MAX_SESSIONS}
@@ -81,6 +90,9 @@ tools_listen = "${PTY_TOOLS_LISTEN:-}"
 tools_attach_ttl = "${PTY_TOOLS_ATTACH_TTL:-24h}"
 tools_attach_ttl_ceiling = "${PTY_TOOLS_ATTACH_TTL_CEILING:-24h}"
 admin_session_ttl = "${PTY_ADMIN_SESSION_TTL:-1h}"
+acp_socket = "${PTY_ACP_SOCKET:-}"
+acp_argv = ${PTY_ACP_ARGV}
+acp_max_agents = ${PTY_ACP_MAX_AGENTS}
 EOF
 
 # Fail before serving rather than after: the same validator the runtime applies

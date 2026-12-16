@@ -110,6 +110,12 @@ spec:
           value: 365d
         - name: PTY_TOOLS_ATTACH_TTL_CEILING
           value: 365d
+        - name: PTY_ACP_SOCKET
+          value: /run/openab-agent/pty/agent.sock
+        - name: PTY_ACP_ARGV
+          value: '["kiro-cli","acp","--trust-all-tools","--agent","openab-bot"]'
+        - name: PTY_ACP_MAX_AGENTS
+          value: "2"
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
@@ -125,6 +131,8 @@ spec:
           mountPath: /run/openab-pty
         - name: pty-tmp
           mountPath: /tmp
+        - name: acp-socket
+          mountPath: /run/openab-agent
 
     # ------------------------------------------------------------------- openab
     # The classic broker: same image, entrypoint overridden. tini is in the
@@ -179,8 +187,8 @@ spec:
             allowed_channels = ["REPLACE_WITH_CHANNEL_ID"]
 
             [agent]
-            command = "kiro-cli"
-            args = ["acp", "--trust-all-tools", "--agent", "openab-bot"]
+            transport = "unix"
+            socket = "/run/openab-agent/pty/agent.sock"
             working_dir = "/workspace"
 
             [pool]
@@ -203,6 +211,8 @@ spec:
         # the broker's sockets (/tmp/openab.sock, OPENAB_AGENT_SOCKET).
         - name: oab-tmp
           mountPath: /tmp
+        - name: acp-socket
+          mountPath: /run/openab-agent
 
   volumes:
     # emptyDir like pod-tailscale.yaml: the workspace, and with it the agent
@@ -210,6 +220,8 @@ spec:
     - name: workspace
       emptyDir: {}
     - name: runtime-state
+      emptyDir: { medium: Memory, sizeLimit: 16Mi }
+    - name: acp-socket
       emptyDir: { medium: Memory, sizeLimit: 16Mi }
     - name: pty-tmp
       emptyDir: { sizeLimit: 512Mi }

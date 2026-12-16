@@ -45,4 +45,15 @@ status=$?
 set -e
 [[ $status -eq 64 ]] || fail "a quote in the ceiling must exit 64, got $status"
 
+run PTY_ACP_SOCKET=/run/openab-agent/agent.sock PTY_ACP_ARGV='["kiro-cli","acp","--agent","openab-bot"]' PTY_ACP_MAX_AGENTS=3 PTY_LISTEN=""
+grep -qx 'acp_socket = "/run/openab-agent/agent.sock"' "$work/cfg/config.toml" \
+    || fail "PTY_ACP_SOCKET override is not rendered"
+grep -qx 'acp_argv = \["kiro-cli","acp","--agent","openab-bot"\]' "$work/cfg/config.toml" \
+    || fail "PTY_ACP_ARGV override is not rendered"
+grep -qx 'acp_max_agents = 3' "$work/cfg/config.toml" \
+    || fail "PTY_ACP_MAX_AGENTS override is not rendered"
+grep -qx 'listen = ""' "$work/cfg/config.toml" \
+    || fail "empty PTY_LISTEN is not rendered"
+
 echo "ok"
+

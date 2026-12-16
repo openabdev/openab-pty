@@ -29,22 +29,25 @@ flowchart LR
     ts["tailscale sidecar<br/>userspace · forwards inbound<br/>to every 127.0.0.1 port"]
 
     subgraph ptyc["openab-pty container"]
-      pty["openab-pty runtime<br/>127.0.0.1:8090 PTY<br/>127.0.0.1:8091 tools"]
+      pty["openab-pty runtime<br/>127.0.0.1:8090 PTY<br/>127.0.0.1:8091 tools<br/>PTY_ACP_SOCKET"]
       shell["session shell<br/>bash + kiro-cli"]
+      acp["kiro-cli acp --agent openab-bot<br/>includeMcpJson: false"]
       ptmp[("/tmp (own)")]
     end
 
     subgraph oabc["openab container — same image, entrypoint override"]
-      oab["openab run -c /tmp/openab.toml<br/>no listener"]
-      acp["kiro-cli acp --agent openab-bot<br/>includeMcpJson: false"]
+      oab["openab run -c /tmp/openab.toml<br/>transport = unix · no listener"]
       otmp[("/tmp (own)<br/>openab.toml · openab.sock<br/>OPENAB_AGENT_SOCKET")]
     end
 
+    sock[("/run/openab-agent (shared)<br/>agent.sock 0600")]
     ws[("/workspace = HOME — shared<br/>kiro login · repos · ~/.kiro<br/>~/.openab state")]
 
     ts -->|loopback| pty
     pty --> shell
-    oab --> acp
+    pty --> acp
+    oab -->|SO_PEERCRED| sock
+    sock --> pty
     shell <--> ws
     acp <--> ws
     pty -. "startup hook writes agent openab-terminal<br/>(mcpServers.computer), sets it default" .-> ws
@@ -126,8 +129,8 @@ bot_token = "${DISCORD_BOT_TOKEN}"
 allowed_channels = ["<channel id>"]
 
 [agent]
-command = "kiro-cli"
-args = ["acp", "--trust-all-tools", "--agent", "openab-bot"]
+transport = "unix"
+socket = "/run/openab-agent/pty/agent.sock"   # /run/openab-agent/agent.sock on ECS
 working_dir = "/workspace"
 ```
 
@@ -258,12 +261,22 @@ later fix will remove.
 
 ### `/workspace` is one trust zone, in both directions
 
-- **Shell to bot.** A session shell can write `~/.kiro` (agents, MCP config,
-  steering, hooks) and anything else the bot's kiro-cli loads, so the next bot
-  session executes it inside the `openab` container. That container is the
-  exposed one. openab is dumpable and has the same uid as everything else, so
-  code running there can read `/proc/<openab pid>/environ`, which holds the
-  Discord token and, on ECS, any task-role credentials URI.
+- **ACP Unix socket (`PTY_ACP_SOCKET`).** With `transport = "unix"` (#83),
+  `openab` never spawns the agent CLI in its own container. Instead,
+  `openab-pty` listens on a `0600` Unix socket in a `0700` directory, verifies
+  every connection with `SO_PEERCRED` (same uid), and starts the configured
+  `PTY_ACP_ARGV` per connection in its own process group. An agent shell has
+  no `openab` process in `/proc` and cannot read `DISCORD_BOT_TOKEN` or
+  `PTY_ADMIN_HASH` (`openab-pty` is non-dumpable). Terminal sessions in the
+  same container can connect to the socket too, which gives them an agent with
+  the same environment they can already run by hand. Agent-only containers
+  (setting `PTY_LISTEN=""` with `PTY_ACP_SOCKET` set) are also supported.
+- **Shell to bot (still one trust zone).** A session shell can still write
+  `~/.kiro` (agents, MCP config, steering, hooks) and anything else the bot's
+  `kiro-cli` loads, because `/workspace` is shared in both directions.
+  The child-process manifests (`deploy/k8s/pod-with-openab-child.yaml` and
+  `deploy/ecs/kiro-with-pty-child.yaml`) remain available until
+  `openabdev/openab#1586` ships in a released image.
 - **Bot to shell.** A Discord prompt injection can make the agent write files a
   session later runs: shell rc files, git hooks, `.env`.
 - **What does not leak directly:** the openab-pty runtime sets itself

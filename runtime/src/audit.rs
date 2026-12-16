@@ -51,6 +51,10 @@ pub enum AuditKind {
     ToolsAttach,
     ToolsDetach,
     ToolsCall,
+    AcpPeerRejected,
+    AcpPreambleRejected,
+    AcpAgentStart,
+    AcpAgentExit,
 }
 
 /// One redacted audit record. `credential_fingerprint` is derived only from a

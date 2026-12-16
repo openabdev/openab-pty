@@ -22,6 +22,7 @@
 //!    not implemented here, and `kill_domain_tier = "tier2-required"` is refused
 //!    at startup rather than silently downgraded.
 
+pub mod acp;
 pub mod admin_auth;
 pub mod audit;
 pub mod capproxy;
