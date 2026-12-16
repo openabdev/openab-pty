@@ -1218,7 +1218,7 @@ while : ; do sleep 5; done
 /// spawner, the real kill domain with the tier that startup detection selects,
 /// and the policy the delivered projection asks for.
 fn adversary_manager(scratch: &Scratch, command: &Path) -> (Arc<SessionManager>, Arc<KillDomain>) {
-    let audit = AuditLogger;
+    let audit = AuditLogger::default();
     let generated = AdminAuthenticator::generate();
     let text = projection(free_port(), command, &generated.verifier);
     let parsed = config::validate_projection(&text).expect("projection must validate");

@@ -141,7 +141,7 @@ impl TokenStore {
     pub fn revoke_session(&self, session: &SessionName) {
         let removed = self.entries.lock().remove(session);
         if let Some(stored) = removed {
-            self.audit.record(
+            self.audit.record_best_effort(
                 AuditEvent::new(AuditKind::TokenRevoked)
                     .session(session, stored.generation)
                     .fingerprint(hash_fingerprint(&stored.hash)),
@@ -189,7 +189,7 @@ impl AttachVerifier {
                     entries.remove(session);
                 }
                 drop(entries);
-                self.audit.record(
+                self.audit.record_best_effort(
                     AuditEvent::new(AuditKind::AttachAuthFailure)
                         .session(session, generation)
                         .source(source.unwrap_or("unknown"))
@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_token_can_reattach_until_revoked() {
-        let store = TokenStore::new(Duration::from_secs(60), AuditLogger);
+        let store = TokenStore::new(Duration::from_secs(60), AuditLogger::default());
         let name = session();
         let minted = store.mint_for_session(name.clone(), Generation(1)).unwrap();
         let token = minted.plaintext.as_bytes().to_vec();
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn revocation_and_generation_fence_invalidate_all_old_tokens() {
-        let store = TokenStore::new(Duration::from_secs(60), AuditLogger);
+        let store = TokenStore::new(Duration::from_secs(60), AuditLogger::default());
         let name = session();
         let minted = store.mint_for_session(name.clone(), Generation(1)).unwrap();
         let token = minted.plaintext.as_bytes().to_vec();
@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn minted_token_is_256_bits_encoded_as_safe_hex() {
-        let store = TokenStore::new(Duration::from_secs(60), AuditLogger);
+        let store = TokenStore::new(Duration::from_secs(60), AuditLogger::default());
         let minted = store.mint_for_session(session(), Generation(0)).unwrap();
         assert_eq!(minted.plaintext.len(), 64);
         assert!(minted

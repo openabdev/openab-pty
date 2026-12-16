@@ -588,7 +588,7 @@ impl ToolsHub {
         if selection_cleared {
             self.notify_tools_list_changed(session);
         }
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::ToolsGrantMinted)
                 .session_name(session)
                 .fingerprint(hash_fingerprint(&hash))
@@ -621,7 +621,7 @@ impl ToolsHub {
             (grants.remove(&key), attached_map.remove(&key), cleared)
         };
         if let Some(grant) = &grant {
-            self.audit.record(
+            self.audit.record_best_effort(
                 AuditEvent::new(AuditKind::ToolsGrantRevoked)
                     .session_name(session)
                     .fingerprint(hash_fingerprint(&grant.hash))
@@ -709,7 +709,7 @@ impl ToolsHub {
             grants.remove(&key);
         }
         drop(grants);
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::ToolsAuthFailure)
                 .session_name(session)
                 .source(source)
@@ -941,7 +941,7 @@ impl ToolsHub {
             tracing::info!(%session, %computer, "tools attach replaced an incumbent Mac");
             incumbent.close(close_code::TAKEOVER);
         }
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::ToolsAttach)
                 .session_name(&session)
                 .source(&peer)
@@ -1120,7 +1120,7 @@ impl ToolsHub {
         {
             writer.abort();
         }
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::ToolsDetach)
                 .session_name(&session)
                 .source(&peer)
@@ -1624,7 +1624,7 @@ impl ToolsHub {
         route: &'static str,
         outcome: &'static str,
     ) {
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::ToolsCall)
                 .session_name(session)
                 .detail(format!(
@@ -1975,7 +1975,7 @@ mod tests {
 
     #[test]
     fn a_minted_secret_verifies_once_per_presentation_and_is_erased() {
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let s = session("a");
         let c = comp("default");
         let minted = hub.mint(&s, &c).unwrap();
@@ -1991,7 +1991,7 @@ mod tests {
 
     #[test]
     fn mint_uses_one_hour_by_default_and_honors_a_requested_ttl() {
-        let hub = ToolsHub::new(DEFAULT_TOOLS_ATTACH_MAX_TTL, AuditLogger);
+        let hub = ToolsHub::new(DEFAULT_TOOLS_ATTACH_MAX_TTL, AuditLogger::default());
         let c = comp("default");
         let before = Instant::now();
         let defaulted = hub.mint(&session("defaulted"), &c).unwrap();
@@ -2010,7 +2010,7 @@ mod tests {
 
     #[test]
     fn mint_refuses_zero_and_over_the_operator_maximum_instead_of_capping() {
-        let hub = ToolsHub::new(Duration::from_secs(24 * 60 * 60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(24 * 60 * 60), AuditLogger::default());
         let c = comp("default");
         assert!(hub
             .mint_with_ttl(&session("zero"), &c, Duration::ZERO)
@@ -2022,7 +2022,7 @@ mod tests {
 
     #[test]
     fn mint_at_expires_at_now_plus_ttl_but_never_past_the_cap() {
-        let hub = ToolsHub::new(Duration::from_secs(7 * 86400), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(7 * 86400), AuditLogger::default());
         let c = comp("default");
         let now = Instant::now();
         let ttl = Duration::from_secs(7 * 86400);
@@ -2074,7 +2074,7 @@ mod tests {
     #[test]
     fn multi_day_grants_remain_valid_past_24h_until_full_term() {
         let max = Duration::from_secs(365 * 86400);
-        let hub = ToolsHub::new(max, AuditLogger);
+        let hub = ToolsHub::new(max, AuditLogger::default());
         let c = comp("default");
         let now = Instant::now();
         let past_24h = now + Duration::from_secs(86400 + 1);
@@ -2104,7 +2104,7 @@ mod tests {
 
     #[test]
     fn a_secret_for_session_a_does_not_open_session_b() {
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let a = session("a");
         let b = session("b");
         let c = comp("default");
@@ -2117,7 +2117,7 @@ mod tests {
 
     #[test]
     fn revoke_and_expiry_drop_the_grant() {
-        let hub = ToolsHub::new(Duration::from_millis(1), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_millis(1), AuditLogger::default());
         let s = session("a");
         let c = comp("default");
         let minted = hub.mint(&s, &c).unwrap();
@@ -2125,7 +2125,7 @@ mod tests {
         let mut presented = SecretBytes::new(minted.plaintext.as_bytes().to_vec());
         assert!(hub.verify(&s, &c, &mut presented, "test").is_err());
 
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let minted = hub.mint(&s, &c).unwrap();
         assert!(hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
         assert!(!hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
@@ -2135,7 +2135,7 @@ mod tests {
 
     #[test]
     fn loopback_keys_are_per_session_and_rotate() {
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let a = session("a");
         let b = session("b");
         let ka = hub.issue_loopback_key(&a);
@@ -2152,7 +2152,7 @@ mod tests {
 
     #[tokio::test]
     async fn not_attached_shape_is_status_tool_only_and_tool_errors() {
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let s = session("a");
         let list = hub
             .handle_loopback(&s, json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
@@ -2220,7 +2220,7 @@ mod tests {
 
     #[test]
     fn sweep_forgets_sessions_that_no_longer_exist() {
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let a = session("a");
         let b = session("b");
         let c = comp("default");
@@ -2235,7 +2235,7 @@ mod tests {
 
     #[test]
     fn detached_status_names_the_last_detach_and_whether_to_wait() {
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let s = session("a");
         let c = comp("default");
         let fresh = hub.detached_status(&s);
@@ -2279,7 +2279,7 @@ mod tests {
 
     #[test]
     fn grant_store_holds_only_sha256_verifier_and_rejects_replayed_verifier() {
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let s = session("verifier-only");
         let c = comp("default");
         let minted = hub.mint(&s, &c).unwrap();
@@ -2376,7 +2376,7 @@ mod tests {
             .finish();
 
         let (secret, verifier_hex) = tracing::subscriber::with_default(subscriber, || {
-            let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+            let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
             let s = session("log-check");
             let c = comp("default");
             let minted = hub.mint(&s, &c).unwrap();
@@ -2436,7 +2436,7 @@ mod tests {
         assert!(ComputerId::parse("bad/path").is_err());
         assert!(ComputerId::parse(&"x".repeat(65)).is_err());
 
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let s = session("multi");
         let c1 = comp("mac-1");
         let c2 = comp("mac-2");

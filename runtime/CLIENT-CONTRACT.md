@@ -919,3 +919,52 @@ no Shepherd automation credential, and no PTY write path):
   responses (such as CPR, OSC 4, and XTVERSION) as well as focus and mouse
   reports, those bytes are forwarded and refresh presence. The presence window
   is configured via `[pty].human_presence_window` (default `300s`).
+
+### 10.1 Dry-run floor endpoint and write-ahead audit
+
+**Endpoints and credential.** The admin plane mints and revokes a per-session
+automation credential (`POST /admin/sessions/{session}/automation-token`,
+`DELETE /admin/sessions/{session}/automation-token`) bound to `(session,
+generation)`. That credential is accepted only for `GET /sessions/{session}/state`
+and `POST /sessions/{session}/floor`, and confers no admin or attach rights.
+
+**Floor request and decision.** `POST /sessions/{session}/floor` accepts
+`{ "request_id": "<id>", "text_sha256": "<64 lowercase hex>", "text_len": <u64> }`
+(never the plaintext message). In dry-run mode the endpoint never writes to
+the PTY and returns either:
+
+- `granted`: `{ "decision": "granted", "dry_run": true, "request_id", "session", "generation", "expires_in_secs" }`
+  (default grant expiry `30s`, configurable via `[pty].floor_grant_ttl`).
+- `refused`: `{ "decision": "refused", "dry_run": true, "request_id", "session", "generation", "reason" }`.
+
+**Idempotency (`request_id`).** A repeated `request_id` for the same
+`(session, generation, credential_fingerprint)` returns the earlier decision
+without re-evaluating or writing a second pair of audit records. The in-memory
+idempotency cache is bounded (256 entries, FIFO eviction).
+
+**Reason codes and precedence.** The closed set of refusal reason codes is:
+`audit_unavailable`, `unknown_state`, `blocked`, `not_idle`, `human_present`,
+`draft_pending`, `foreground_not_agent`, `approval_required` (reserved), and
+`floor_busy` (reserved). When multiple checks fail, the response `reason`
+reports the first failing check in that precedence order, and the audit record
+lists all failing checks. Until `done` semantics are settled in §10, only a
+reported `idle` state (via OSC 7501) passes `not_idle`.
+
+**Human presence and draft rule.** The human-presence window defaults to `300s`
+(configurable via `[pty].human_presence_window`) and is refreshed only by
+operator keystrokes (never by WebSocket pings/pongs or stripped capability
+replies). Any human keystroke byte sets `draft_pending`; only an unmodified CR
+(`\r`) or unmodified `CSI 13 u` (`\x1b[13u`) outside bracketed paste clears it
+(unless bytes follow the last Enter in the same chunk). LF (`\n`), modified
+Enter (such as Shift+Enter), cursor keys, timers, and turn advances never clear
+the draft.
+
+**Foreground check.** The PTY master's foreground process group (`tcgetpgrp`)
+must match the process group of the session's spawned leader; any mismatch or
+read failure refuses with `foreground_not_agent`.
+
+**Write-ahead audit.** Every floor evaluation writes `floor_requested` before
+evaluating checks and `floor_granted` or `floor_refused` before returning the
+decision. If either audit write fails, the response is `audit_unavailable`.
+Existing lifecycle events remain best-effort so an audit failure never refuses
+or delays operator attach or typing.

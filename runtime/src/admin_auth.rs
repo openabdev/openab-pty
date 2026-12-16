@@ -170,7 +170,7 @@ impl AdminSessionStore {
             });
         }
 
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::AdminSessionMinted)
                 .fingerprint(id.clone())
                 .source(source_label)
@@ -232,7 +232,7 @@ impl AdminSessionStore {
                 .map(|pos| entries.remove(pos))
         };
         if let Some(entry) = removed {
-            self.audit.record(
+            self.audit.record_best_effort(
                 AuditEvent::new(AuditKind::AdminSessionRevoked)
                     .fingerprint(entry.id)
                     .source(source.unwrap_or("unknown"))
@@ -254,7 +254,7 @@ impl AdminSessionStore {
         };
         let count = drained.len();
         for entry in drained {
-            self.audit.record(
+            self.audit.record_best_effort(
                 AuditEvent::new(AuditKind::AdminSessionRevoked)
                     .fingerprint(entry.id)
                     .source(source.unwrap_or("unknown"))
@@ -557,7 +557,7 @@ impl AdminAuthenticator {
     }
 
     fn audit_failure(&self, source: Option<&str>, detail: String) {
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::AdminAuthFailure)
                 .fingerprint(self.fingerprint.clone())
                 .source(source.unwrap_or("unknown"))
@@ -617,7 +617,8 @@ mod tests {
         let generated = AdminAuthenticator::generate();
         assert_eq!(generated.plaintext.len(), 64);
         let auth =
-            AdminAuthenticator::from_verifier_hash(&generated.verifier, AuditLogger).unwrap();
+            AdminAuthenticator::from_verifier_hash(&generated.verifier, AuditLogger::default())
+                .unwrap();
         let mut presented = SecretBytes::from_slice(generated.plaintext.as_bytes());
         auth.verify(&mut presented, Some("test")).unwrap();
         assert!(presented.as_bytes().iter().all(|byte| *byte == 0));
@@ -630,7 +631,7 @@ mod tests {
             &generated.verifier,
             1,
             Duration::from_secs(1),
-            AuditLogger,
+            AuditLogger::default(),
         )
         .unwrap();
         let mut bad = SecretBytes::from_slice(b"synthetic-invalid-admin-credential");
@@ -661,7 +662,7 @@ mod tests {
             &generated.verifier,
             4,
             Duration::from_secs(30),
-            AuditLogger,
+            AuditLogger::default(),
         )
         .unwrap();
         for _ in 0..200 {
@@ -711,7 +712,7 @@ mod tests {
             &generated.verifier,
             4,
             Duration::from_millis(200),
-            AuditLogger,
+            AuditLogger::default(),
         )
         .unwrap();
         assert!(matches!(
@@ -757,7 +758,7 @@ mod tests {
             &generated.verifier,
             4,
             Duration::from_secs(30),
-            AuditLogger,
+            AuditLogger::default(),
         )
         .unwrap();
         assert!(matches!(
@@ -789,7 +790,7 @@ mod tests {
             &generated.verifier,
             4,
             Duration::from_secs(30),
-            AuditLogger,
+            AuditLogger::default(),
         )
         .unwrap();
         assert!(matches!(
@@ -821,8 +822,9 @@ mod tests {
     fn admin_session_tokens_are_hash_only_short_lived_and_revocable() {
         let generated = AdminAuthenticator::generate();
         let auth =
-            AdminAuthenticator::from_verifier_hash(&generated.verifier, AuditLogger).unwrap();
-        let store = AdminSessionStore::new(Duration::from_secs(60), AuditLogger);
+            AdminAuthenticator::from_verifier_hash(&generated.verifier, AuditLogger::default())
+                .unwrap();
+        let store = AdminSessionStore::new(Duration::from_secs(60), AuditLogger::default());
 
         assert!(store.mint(Duration::ZERO, Some("127.0.0.1")).is_err());
         assert!(store
@@ -872,7 +874,7 @@ mod tests {
 
     #[test]
     fn admin_session_tokens_expire_and_cannot_exceed_capacity() {
-        let store = AdminSessionStore::new(Duration::from_secs(60), AuditLogger);
+        let store = AdminSessionStore::new(Duration::from_secs(60), AuditLogger::default());
         let minted = store
             .mint(Duration::from_millis(5), Some("127.0.0.1"))
             .unwrap();

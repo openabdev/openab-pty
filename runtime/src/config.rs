@@ -113,6 +113,10 @@ pub struct PtyConfig {
     /// Window within which a human keystroke on the attach input stream marks
     /// the operator as present (default `300s`).
     pub human_presence_window: Duration,
+    /// Short expiry advertised on a dry-run floor grant (default `30s`, minimum `1s`).
+    pub floor_grant_ttl: Duration,
+    /// Lifetime of a per-session automation credential (default `900s`, minimum `1s`).
+    pub automation_token_ttl: Duration,
 }
 
 const PTY_KEYS: &[&str] = &[
@@ -139,6 +143,8 @@ const PTY_KEYS: &[&str] = &[
     "acp_argv",
     "acp_max_agents",
     "human_presence_window",
+    "floor_grant_ttl",
+    "automation_token_ttl",
 ];
 
 /// Parse and fail-closed validate a delivered PTY projection.
@@ -213,6 +219,9 @@ pub fn validate_projection(input: &str) -> Result<PtyConfig, Error> {
             "tools_list_mode",
             "always_prefixed",
         )?)?,
+        human_presence_window: duration_with_default(pty, "human_presence_window", "300s")?,
+        floor_grant_ttl: duration_with_default(pty, "floor_grant_ttl", "30s")?,
+        automation_token_ttl: duration_with_default(pty, "automation_token_ttl", "900s")?,
         kill_domain_requirement: parse_kill_domain(string_with_default(
             pty,
             "kill_domain_tier",
@@ -221,9 +230,21 @@ pub fn validate_projection(input: &str) -> Result<PtyConfig, Error> {
         acp_socket: string_with_default(pty, "acp_socket", "")?.to_string(),
         acp_argv: string_array_with_default(pty, "acp_argv")?,
         acp_max_agents: usize_with_default(pty, "acp_max_agents", 2)?,
-        human_presence_window: duration_with_default(pty, "human_presence_window", "300s")?,
     };
     validate_lifecycle(&config)?;
+    if config.human_presence_window.is_zero() {
+        return Err(Error::Config(
+            "human_presence_window must be non-zero".into(),
+        ));
+    }
+    if config.floor_grant_ttl < Duration::from_secs(1) {
+        return Err(Error::Config("floor_grant_ttl must be at least 1s".into()));
+    }
+    if config.automation_token_ttl < Duration::from_secs(1) {
+        return Err(Error::Config(
+            "automation_token_ttl must be at least 1s".into(),
+        ));
+    }
     validate_admission(&config)?;
     Ok(config)
 }

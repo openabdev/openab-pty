@@ -38,6 +38,7 @@ use crate::audit::{AuditEvent, AuditKind, AuditLogger, TerminationClass};
 use crate::capproxy::CapabilityProxy;
 use crate::close_code;
 use crate::config::{PtyConfig, DEFAULT_HUMAN_PRESENCE_WINDOW_SECS};
+use crate::floor::{DraftTracker, FloorSessionView};
 use crate::killdomain::{KillDomain, KillDomainTier, SessionKillDomain, TeardownOutcome};
 use crate::osc7501::{
     AgentState, AgentStateSnapshot, BlockedKind, HumanPresenceSnapshot, Osc7501Parser,
@@ -374,6 +375,8 @@ pub trait PtyControl: Send + Sync {
     fn resize(&self, size: WindowSize) -> Result<(), Error>;
     /// Non-blocking: `Some(code)` once the child has exited.
     fn try_wait(&self) -> Result<Option<i32>, Error>;
+    /// Foreground process group of the PTY master (`tcgetpgrp`), if readable.
+    fn foreground_pgid(&self) -> Result<Option<i32>, Error>;
 }
 
 /// A spawned PTY plus its master ends.
@@ -486,6 +489,10 @@ impl PtyControl for PortablePtyControl {
     fn try_wait(&self) -> Result<Option<i32>, Error> {
         let status = self.child.lock().try_wait()?;
         Ok(status.map(|status| status.exit_code() as i32))
+    }
+
+    fn foreground_pgid(&self) -> Result<Option<i32>, Error> {
+        Ok(self.master.lock().process_group_leader())
     }
 }
 
@@ -746,6 +753,45 @@ struct SessionState {
     takeovers: TakeoverLimiter,
 }
 
+/// Read-only floor/sensing telemetry tracked per session.
+#[derive(Debug)]
+struct FloorTelemetry {
+    osc_parser: Osc7501Parser,
+    agent_state: AgentState,
+    agent_state_at: Option<std::time::Instant>,
+    last_human_input: Option<std::time::Instant>,
+    draft: DraftTracker,
+    last_observed_fg_pgid: Option<i32>,
+}
+
+impl Default for FloorTelemetry {
+    fn default() -> Self {
+        Self {
+            osc_parser: Osc7501Parser::new(),
+            agent_state: AgentState::Unknown,
+            agent_state_at: None,
+            last_human_input: None,
+            draft: DraftTracker::new(),
+            last_observed_fg_pgid: None,
+        }
+    }
+}
+
+/// Read-only state & human-presence snapshot exposed to the automation plane.
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionStateSnapshot {
+    pub session: String,
+    pub generation: u64,
+    pub alive: bool,
+    #[serde(flatten)]
+    pub agent_state: AgentState,
+    pub agent_state_age_secs: Option<u64>,
+    pub human_present: bool,
+    pub last_human_input_age_secs: Option<u64>,
+    pub draft_pending: bool,
+    pub foreground_is_agent: bool,
+}
+
 /// One live session.
 pub struct Session {
     name: SessionName,
@@ -754,6 +800,8 @@ pub struct Session {
     colorterm: Option<ColorTerm>,
     input: tokio::sync::mpsc::Sender<InputChunk>,
     control: Arc<dyn PtyControl>,
+    leader_pid: Option<i32>,
+    telemetry: Mutex<FloorTelemetry>,
     /// Never locked while the state lock is held: teardown must not be able to
     /// deadlock against attach.
     kill: tokio::sync::Mutex<SessionKillDomain>,
@@ -860,7 +908,7 @@ impl Session {
         self.input
             .try_send(InputChunk {
                 conn,
-                bytes: filtered,
+                bytes: filtered.clone(),
                 runtime_originated: false,
             })
             .map_err(|error| match error {
@@ -869,6 +917,7 @@ impl Session {
             })?;
         *self.io.last_human_input.lock() = Some(std::time::Instant::now());
         self.io.touch(self.epoch);
+        self.observe_human_input(&filtered);
         Ok(())
     }
 
@@ -934,6 +983,71 @@ impl Session {
 
     pub fn generation(&self) -> Generation {
         self.state.lock().generation
+    }
+
+    fn observe_human_input(&self, bytes: &[u8]) {
+        let mut t = self.telemetry.lock();
+        t.last_human_input = Some(std::time::Instant::now());
+        t.draft.on_human_bytes(bytes);
+    }
+
+    fn observe_output(&self, bytes: &[u8]) {
+        let mut t = self.telemetry.lock();
+        let updates = t.osc_parser.feed(bytes);
+        if let Some(last) = updates.into_iter().last() {
+            t.agent_state = last;
+            t.agent_state_at = Some(std::time::Instant::now());
+        }
+    }
+
+    /// Read-only state and human-presence snapshot. Never touches PTY writer or input queue.
+    pub fn state_snapshot(&self, human_presence_window: Duration) -> SessionStateSnapshot {
+        let view = self.floor_view();
+        let now = std::time::Instant::now();
+        let last_human_input_age_secs = view
+            .last_human_input
+            .map(|ts| now.saturating_duration_since(ts).as_secs());
+        let human_present = view
+            .last_human_input
+            .map(|ts| now.saturating_duration_since(ts) < human_presence_window)
+            .unwrap_or(false);
+        SessionStateSnapshot {
+            session: view.session.as_str().to_owned(),
+            generation: view.generation.0,
+            alive: view.alive,
+            agent_state: view.agent_state,
+            agent_state_age_secs: view.agent_state_age_secs,
+            human_present,
+            last_human_input_age_secs,
+            draft_pending: view.draft_pending,
+            foreground_is_agent: view.foreground_is_agent,
+        }
+    }
+
+    /// Read-only view for dry-run floor evaluation. Contains no PTY writer or input queue.
+    pub fn floor_view(&self) -> FloorSessionView {
+        let generation = self.state.lock().generation;
+        let alive = self.io.alive.load(Ordering::Acquire);
+        let fg = self.control.foreground_pgid().ok().flatten();
+        let foreground_is_agent = matches!(
+            (self.leader_pid, fg),
+            (Some(leader), Some(fg_pgid)) if leader == fg_pgid
+        );
+        let now = std::time::Instant::now();
+        let mut t = self.telemetry.lock();
+        t.last_observed_fg_pgid = fg;
+        FloorSessionView {
+            session: self.name.clone(),
+            generation,
+            alive,
+            agent_state: t.agent_state.clone(),
+            agent_state_age_secs: t
+                .agent_state_at
+                .map(|ts| now.saturating_duration_since(ts).as_secs()),
+            last_human_input: t.last_human_input,
+            draft_pending: t.draft.is_draft_pending(),
+            foreground_is_agent,
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1314,7 +1428,7 @@ impl SessionManager {
         };
         let size = WindowSize::default();
         let credential = self.spawn_session(name.clone(), size, next_generation, colorterm)?;
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::SessionRestart)
                 .session(name, credential.generation)
                 .detail("restart_in_place: fresh process, empty scrollback"),
@@ -1450,6 +1564,8 @@ impl SessionManager {
             colorterm,
             input: input_tx,
             control: spawned.control.clone(),
+            leader_pid: spawned.pid,
+            telemetry: Mutex::new(FloorTelemetry::default()),
             kill: tokio::sync::Mutex::new(containment),
             filter: self
                 .config
@@ -1476,7 +1592,7 @@ impl SessionManager {
         let token = self.tokens.mint_for_session(name.clone(), generation)?;
         self.publish(name.clone(), session);
         Metrics::bump(&self.metrics.sessions_created);
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::SessionCreate)
                 .session(&name, generation)
                 .detail(format!("kill_domain={}", self.kill.tier().label())),
@@ -1610,7 +1726,7 @@ impl SessionManager {
             was_takeover = state.owner_conn != ConnGeneration(0);
             if was_takeover && !state.takeovers.allow(generation, now, &self.policy) {
                 Metrics::bump(&self.metrics.takeovers_rate_limited);
-                self.audit.record(
+                self.audit.record_best_effort(
                     AuditEvent::new(AuditKind::TakeoverAnomaly)
                         .session(name, generation)
                         .source(source.unwrap_or("unknown"))
@@ -1672,7 +1788,7 @@ impl SessionManager {
             // affect its successor, which owns a different Outbound.
             previous.close(close_code::TAKEOVER);
             Metrics::bump(&self.metrics.takeovers);
-            self.audit.record(
+            self.audit.record_best_effort(
                 AuditEvent::new(AuditKind::TakeoverAnomaly)
                     .session(name, generation)
                     .source(source.unwrap_or("unknown"))
@@ -1722,7 +1838,7 @@ impl SessionManager {
         // Attach-time initial size is part of resize propagation, not an extra.
         let _ = session.control.resize(size);
         session.io.touch(self.epoch);
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::Attach)
                 .session(name, generation)
                 .source(source.unwrap_or("unknown")),
@@ -1779,7 +1895,7 @@ impl SessionManager {
         }
         let token = self.tokens.mint_for_session(name.clone(), generation)?;
         self.audit
-            .record(AuditEvent::new(AuditKind::SessionRenew).session(name, generation));
+            .record_best_effort(AuditEvent::new(AuditKind::SessionRenew).session(name, generation));
         Ok(SessionCredential {
             session: name.clone(),
             generation,
@@ -1900,7 +2016,7 @@ impl SessionManager {
         };
         session.io.buffer.lock().clear();
 
-        self.audit.record(
+        self.audit.record_best_effort(
             AuditEvent::new(AuditKind::SessionKill)
                 .session(&session.name, generation)
                 .termination(class)
@@ -2113,6 +2229,7 @@ impl SessionManager {
         session.io.osc7501.lock().process(&forwarded);
         // Buffer lock only. The state lock is never on the output path, so a
         // busy session cannot slow an attach, a renew, or a teardown.
+        session.observe_output(&forwarded);
         session.io.buffer.lock().write(&forwarded);
         session.io.touch(self.epoch);
         let subscriber = session.io.subscriber.lock().clone();
@@ -2227,6 +2344,7 @@ mod tests {
     struct FakePtyState {
         resizes: Mutex<Vec<WindowSize>>,
         exit: Mutex<Option<i32>>,
+        foreground_pgid: Mutex<Option<Result<Option<i32>, String>>>,
     }
 
     struct FakeControl(Arc<FakePtyState>);
@@ -2238,6 +2356,14 @@ mod tests {
         }
         fn try_wait(&self) -> Result<Option<i32>, Error> {
             Ok(*self.0.exit.lock())
+        }
+
+        fn foreground_pgid(&self) -> Result<Option<i32>, Error> {
+            match &*self.0.foreground_pgid.lock() {
+                Some(Ok(pgid)) => Ok(*pgid),
+                Some(Err(msg)) => Err(Error::Other(msg.clone())),
+                None => Ok(None),
+            }
         }
     }
 
@@ -2385,7 +2511,7 @@ mod tests {
     fn kill_domain() -> Arc<KillDomain> {
         Arc::new(KillDomain::with_signals(
             TrackingLimits::default(),
-            AuditLogger,
+            AuditLogger::default(),
             Arc::new(DeadSignals),
         ))
     }
@@ -2398,8 +2524,8 @@ mod tests {
         SessionManager::new(
             config(overrides),
             policy,
-            TokenStore::with_default_ttl(AuditLogger),
-            AuditLogger,
+            TokenStore::with_default_ttl(AuditLogger::default()),
+            AuditLogger::default(),
             kill_domain(),
             spawner,
         )

@@ -28,6 +28,7 @@ pub mod audit;
 pub mod capproxy;
 pub mod config;
 pub mod containment;
+pub mod floor;
 pub mod hook;
 pub mod killdomain;
 pub mod osc7501;
@@ -120,7 +121,7 @@ impl fmt::Display for ComputerId {
 /// Monotonically increasing per-session fence. Bumped by renew, kill, and
 /// restart-in-place; every outstanding attach token for the session becomes
 /// invalid the moment it changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Generation(pub u64);
 
 impl fmt::Display for Generation {

@@ -663,7 +663,7 @@ impl SessionKillDomain {
                 .fetch_add(outcome.survivors.len() as u64, Ordering::Relaxed);
             // A Tier 1 survivor is the documented best-effort outcome: audited
             // as an anomaly so it is observable, not silent.
-            self.audit.record(
+            self.audit.record_best_effort(
                 AuditEvent::new(AuditKind::Tier1SurvivorDetected)
                     .session(&self.session, self.generation)
                     .detail(format!(
@@ -890,7 +890,7 @@ mod tests {
     }
 
     fn tier1_domain(signals: Arc<dyn ProcessSignals>) -> KillDomain {
-        KillDomain::with_signals(TrackingLimits::default(), AuditLogger, signals)
+        KillDomain::with_signals(TrackingLimits::default(), AuditLogger::default(), signals)
     }
 
     #[test]
@@ -1065,7 +1065,7 @@ mod tests {
                 max_tracked_global: 100,
                 reserved_fd_headroom: 0,
             },
-            AuditLogger,
+            AuditLogger::default(),
             FakeSignals::new(vec![]),
         );
         let mut domain = per_session.open_session(&session(), Generation(3)).unwrap();
@@ -1082,7 +1082,7 @@ mod tests {
                 max_tracked_global: 1,
                 reserved_fd_headroom: 0,
             },
-            AuditLogger,
+            AuditLogger::default(),
             FakeSignals::new(vec![]),
         );
         let mut a = global
@@ -1111,7 +1111,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "spawns real processes"]
     async fn tier1_teardown_against_a_real_process_group() {
-        let domain = KillDomain::new(TrackingLimits::default(), AuditLogger);
+        let domain = KillDomain::new(TrackingLimits::default(), AuditLogger::default());
         let mut session_domain = domain
             .open_session(&SessionName::parse("real-tier1").unwrap(), Generation(1))
             .unwrap();

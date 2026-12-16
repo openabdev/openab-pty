@@ -838,7 +838,7 @@ fn state_model_tools_hub_invariants_and_issue_127_semantics() {
 
 #[test]
 fn replay_token_store_generation_and_expiry_invariants() {
-    let store = TokenStore::new(Duration::from_millis(250), AuditLogger);
+    let store = TokenStore::new(Duration::from_millis(250), AuditLogger::default());
     let verifier = store.attach_verifier();
     let s1 = SessionName::parse("sess-1").unwrap();
 
@@ -886,7 +886,7 @@ fn replay_token_store_generation_and_expiry_invariants() {
 #[tokio::test]
 async fn replay_tools_hub_multislot_cap_and_issue_127_traces() {
     let max_ttl = Duration::from_secs(24 * 60 * 60);
-    let hub = Arc::new(ToolsHub::new(max_ttl, AuditLogger));
+    let hub = Arc::new(ToolsHub::new(max_ttl, AuditLogger::default()));
     let addr = start_mini_hub(hub.clone()).await;
 
     let s1 = SessionName::parse("sess-1").unwrap();

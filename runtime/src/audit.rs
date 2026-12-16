@@ -7,6 +7,8 @@ use crate::{Generation, SessionName};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::fmt;
+use std::sync::Arc;
 
 /// The actor that ended a session. This is deliberately explicit: lifecycle
 /// recovery must distinguish an operator kill from child self-exit, from TTL
@@ -55,6 +57,12 @@ pub enum AuditKind {
     AcpPreambleRejected,
     AcpAgentStart,
     AcpAgentExit,
+    FloorRequested,
+    FloorGranted,
+    FloorRefused,
+    AutomationTokenMinted,
+    AutomationTokenRevoked,
+    AutomationAuthFailure,
 }
 
 /// One redacted audit record. `credential_fingerprint` is derived only from a
@@ -75,6 +83,18 @@ pub struct AuditEvent {
     pub termination: Option<TerminationClass>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_len: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasons: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
 }
 
 impl AuditEvent {
@@ -88,6 +108,12 @@ impl AuditEvent {
             source: None,
             termination: None,
             detail: None,
+            request_id: None,
+            text_sha256: None,
+            text_len: None,
+            decision: None,
+            reasons: None,
+            dry_run: None,
         }
     }
 
@@ -125,6 +151,32 @@ impl AuditEvent {
         self.detail = Some(detail.into());
         self
     }
+
+    pub fn request_id(mut self, request_id: impl Into<String>) -> Self {
+        self.request_id = Some(request_id.into());
+        self
+    }
+
+    pub fn text_digest(mut self, sha256: impl Into<String>, len: u64) -> Self {
+        self.text_sha256 = Some(sha256.into());
+        self.text_len = Some(len);
+        self
+    }
+
+    pub fn decision(mut self, decision: impl Into<String>) -> Self {
+        self.decision = Some(decision.into());
+        self
+    }
+
+    pub fn reasons(mut self, reasons: Vec<String>) -> Self {
+        self.reasons = Some(reasons);
+        self
+    }
+
+    pub fn dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = Some(dry_run);
+        self
+    }
 }
 
 /// A deliberately short stable identifier for a non-reversible stored hash.
@@ -133,13 +185,54 @@ pub fn hash_fingerprint(hash: &[u8]) -> String {
     format!("h:{}", hex::encode(&digest[..8]))
 }
 
+/// Error returned when an audit sink refuses or fails to accept a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditError(pub String);
+
+impl fmt::Display for AuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "audit write failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for AuditError {}
+
+/// Sink seam for write-ahead audit.
+///
+/// The default logger writes structured events via `tracing`; tests and
+/// stricter sinks can plug in a custom [`AuditSink`] to observe write order
+/// or inject failures.
+pub trait AuditSink: Send + Sync + fmt::Debug {
+    fn write(&self, event: &AuditEvent) -> Result<(), AuditError>;
+}
+
 /// The initial audit sink is tracing. Keeping it small lets server/session code
 /// use a single structured path without accumulating plaintext-prone ad-hoc logs.
 #[derive(Clone, Debug, Default)]
-pub struct AuditLogger;
+pub struct AuditLogger {
+    sink: Option<Arc<dyn AuditSink>>,
+}
 
 impl AuditLogger {
-    pub fn record(&self, event: AuditEvent) {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_sink(sink: Arc<dyn AuditSink>) -> Self {
+        Self { sink: Some(sink) }
+    }
+
+    /// Record an audit event, returning whether the sink accepted it.
+    ///
+    /// Write-ahead callers (floor requests) MUST check this result and refuse
+    /// the action if it fails. Existing lifecycle callers should use
+    /// [`Self::record_best_effort`] so an audit failure never blocks or delays
+    /// operator attach or keystrokes.
+    #[must_use = "floor audit must check result; lifecycle events should use record_best_effort"]
+    pub fn record(&self, event: AuditEvent) -> Result<(), AuditError> {
+        if let Some(sink) = &self.sink {
+            sink.write(&event)?;
+        }
         tracing::info!(
             audit_kind = ?event.kind,
             session = event.session.as_deref(),
@@ -148,8 +241,24 @@ impl AuditLogger {
             source = event.source.as_deref(),
             termination = ?event.termination,
             detail = event.detail.as_deref(),
+            request_id = event.request_id.as_deref(),
+            text_sha256 = event.text_sha256.as_deref(),
+            text_len = event.text_len,
+            decision = event.decision.as_deref(),
+            reasons = ?event.reasons,
+            dry_run = event.dry_run,
             "openab-pty audit"
         );
+        Ok(())
+    }
+
+    /// Best-effort audit recording for lifecycle events (attach, detach,
+    /// session create/kill, keystroke-path failures). Never propagates an error
+    /// and never delays the operator.
+    pub fn record_best_effort(&self, event: AuditEvent) {
+        if let Err(err) = self.record(event) {
+            tracing::warn!(error = %err, "best-effort audit write failed");
+        }
     }
 }
 
@@ -177,5 +286,24 @@ mod tests {
         // An operator kill and a TTL expiry must be separable in the audit trail:
         // one is somebody's decision, the other is the clock.
         assert_ne!(TerminationClass::AdminKill, TerminationClass::TtlExpired);
+    }
+
+    #[derive(Debug)]
+    struct FailingSink;
+
+    impl AuditSink for FailingSink {
+        fn write(&self, _event: &AuditEvent) -> Result<(), AuditError> {
+            Err(AuditError("disk full".into()))
+        }
+    }
+
+    #[test]
+    fn failing_sink_returns_error_from_record_and_best_effort_does_not_panic() {
+        let logger = AuditLogger::with_sink(Arc::new(FailingSink));
+        let err = logger
+            .record(AuditEvent::new(AuditKind::FloorRequested))
+            .unwrap_err();
+        assert!(err.to_string().contains("disk full"));
+        logger.record_best_effort(AuditEvent::new(AuditKind::Attach));
     }
 }
