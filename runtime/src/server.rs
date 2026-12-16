@@ -2311,6 +2311,7 @@ fn authorize_automation(
         let _ = state.automation_verifier.verify(
             &name,
             crate::Generation(0),
+            false,
             token.as_bytes(),
             Some(&source),
         );
@@ -2324,7 +2325,13 @@ fn authorize_automation(
     };
     let grant = state
         .automation_verifier
-        .verify(&name, sess.generation(), token.as_bytes(), Some(&source))
+        .verify(
+            &name,
+            sess.generation(),
+            sess.is_alive(),
+            token.as_bytes(),
+            Some(&source),
+        )
         .map_err(|_| {
             (
                 StatusCode::UNAUTHORIZED,

@@ -938,26 +938,31 @@ first-line).
       "expires_in_secs": 900
     }
     ```
-  - `expires_in_secs` reports `[pty].automation_token_ttl` (default `900s`,
-    minimum `1s`; decoupled from `attach_token_ttl`). Re-minting replaces and
+  - `expires_in_secs` reports the configured `[pty].automation_token_ttl`
+    (the original TTL in seconds, not remaining time; default `900s`, minimum
+    `1s`; decoupled from `attach_token_ttl`). Re-minting replaces and
     invalidates the previous token; `renew`/`restart` (generation bump) and
     runtime restart invalidate in-memory tokens.
-  - Errors: `401` on invalid/missing admin credential (`429` under backoff),
-    `400` on invalid session name, `404` on unknown session, `409` on dead
-    session, `503` if the audit write fails (token is not stored and plaintext
-    is not returned).
+  - Errors: `admin_gate` failures (`401` on invalid/missing admin credential,
+    `413` on oversized auth header, `429` under source backoff, `503` when the
+    auth gate is busy), `400` on invalid session name, `404` on unknown
+    session, `409` on dead session, `503` if the audit write fails (token is
+    not stored and plaintext is not returned).
 - `DELETE /admin/sessions/{session}/automation-token`:
   - Writes `automation_token_revoked` to the audit log **before** removing an
-    active token, and returns `204 No Content` (also `204` if no token is
-    active). Session `kill` also revokes any active automation token.
-  - Errors: `401` on invalid/missing admin credential (`429` under backoff),
-    `400` on invalid session name, `503` if the audit write fails (token
-    remains active until revocation succeeds).
+    active token, and is idempotent: returns `204 No Content` even if no token
+    is active or the session is unknown/already gone. Session `kill` also
+    revokes any active automation token.
+  - Errors: `admin_gate` failures (`401`, `413`, `429`, `503`), `400` on
+    invalid session name, `503` if the audit write fails (token remains active
+    until revocation succeeds).
 
 **Automation state endpoint (`GET /sessions/{session}/state`).**
 Requires the per-session automation bearer token (checked before any other work;
-`401` on missing, invalid, wrong-session, wrong-generation, or expired token).
-Returns `200` with flattened JSON:
+`401` on missing, invalid, wrong-session, wrong-generation, expired token, or
+when the target session is dead (`!alive`) or unknown/absent — whether still
+remembered in the manager or already forgotten). Returns `200` with flattened
+JSON:
 
 ```json
 {
@@ -965,7 +970,7 @@ Returns `200` with flattened JSON:
   "generation": 1,
   "alive": true,
   "attached": false,
-  "state": "idle",
+  "state": "blocked",
   "kind": "permission",
   "agent_state_age_secs": 12,
   "human_present": false,
@@ -975,13 +980,16 @@ Returns `200` with flattened JSON:
 }
 ```
 
-`kind` is omitted when absent; `agent_state_age_secs` and
-`last_human_input_age_secs` are `null` before any report or human input.
+`kind` is retained only when `state` is `blocked` (and omitted otherwise);
+`agent_state_age_secs` and `last_human_input_age_secs` are `null` before any
+report or human input.
 
 **Dry-run floor request and decision (`POST /sessions/{session}/floor`).**
 Requires the per-session automation bearer token (checked **before** JSON
-parsing; `401` on auth failure) and enforces a 4 KiB body limit (`413` if
-exceeded). The request body is a closed JSON object (`deny_unknown_fields`):
+parsing; `401` on auth failure, including when the target session is dead
+(`!alive`) or unknown/absent — whether still remembered or already forgotten)
+and enforces a 4 KiB body limit (`413` if exceeded). The request body is a
+closed JSON object (`deny_unknown_fields`):
 
 ```json
 {
@@ -996,14 +1004,18 @@ Any unknown field (such as plaintext `"text"`), malformed JSON, or invalid
 endpoint never writes to the PTY and returns `200` with either:
 
 - `granted`: `{ "decision": "granted", "dry_run": true, "request_id", "session", "generation", "expires_in_secs" }`
-  (`expires_in_secs` reports the configured `[pty].floor_grant_ttl` in seconds,
-  default `30s`, minimum `1s`, including on cached idempotent replays).
+  (`expires_in_secs` reports the configured `[pty].floor_grant_ttl` — the
+  original TTL in seconds, not remaining time; default `30s`, minimum `1s`,
+  including on cached idempotent replays).
 - `refused`: `{ "decision": "refused", "dry_run": true, "request_id", "session", "generation", "reason" }`.
 
 **Idempotency (`request_id`).** Keyed atomically by
 `(session, generation, credential_fingerprint, request_id, text_sha256, text_len)`
 with in-flight deduplication so concurrent identical requests evaluate and audit
-at most once and return identical responses. The bounded in-memory cache (256
+at most once and return identical responses. Binding `(text_sha256, text_len)`
+into the idempotency key is a deliberate deviation from `#100` (which keyed
+only on `request_id`) so reusing a `request_id` with different payload text
+never returns a stale cached decision. The bounded in-memory cache (256
 entries, FIFO eviction) deliberately **does not cache `audit_unavailable`** so
 callers can retry once the audit sink recovers.
 
@@ -1014,8 +1026,10 @@ callers can retry once the audit sink recovers.
 reports the first failing check in that precedence order, and the audit record
 lists all failing checks. Until `done` semantics are settled in §10, only a
 reported `idle` state (via shared OSC 7501 sensing in §10.1) passes `not_idle`.
-Dead sessions (`alive == false`) are explicitly refused with
-`foreground_not_agent` and are never granted.
+HTTP automation routes reject dead (`!alive`) or unknown sessions with `401` at
+auth time; as defense-in-depth, direct `evaluate_floor` calls on a dead
+`FloorSessionView` (`alive == false`) also refuse with `foreground_not_agent`
+and never grant.
 
 **Human presence and draft rule.** `human_present` is `true` iff an attach
 client is connected (`attached == true`) and `last_human_input` is within

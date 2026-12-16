@@ -78,7 +78,15 @@ impl AuditSink for TestAuditSink {
 struct FakePtyHandle {
     written: Mutex<Vec<u8>>,
     foreground_pgid: Mutex<Result<Option<i32>, String>>,
+    exit_status: Mutex<Option<i32>>,
     output_tx: std_mpsc::Sender<Vec<u8>>,
+}
+
+impl FakePtyHandle {
+    fn simulate_exit(&self, code: i32) {
+        *self.exit_status.lock() = Some(code);
+        let _ = self.output_tx.send(Vec::new());
+    }
 }
 
 struct FakeControl(Arc<FakePtyHandle>);
@@ -88,7 +96,7 @@ impl PtyControl for FakeControl {
         Ok(())
     }
     fn try_wait(&self) -> Result<Option<i32>, Error> {
-        Ok(None)
+        Ok(*self.0.exit_status.lock())
     }
     fn foreground_pgid(&self) -> Result<Option<i32>, Error> {
         match &*self.0.foreground_pgid.lock() {
@@ -104,6 +112,7 @@ impl Read for ChannelReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if self.1.is_empty() {
             match self.0.recv() {
+                Ok(bytes) if bytes.is_empty() => return Ok(0),
                 Ok(bytes) => self.1 = bytes,
                 Err(_) => return Ok(0),
             }
@@ -172,6 +181,7 @@ impl PtySpawner for FakeSpawner {
         let handle = Arc::new(FakePtyHandle {
             written: Mutex::new(Vec::new()),
             foreground_pgid: Mutex::new(Ok(Some(pid))),
+            exit_status: Mutex::new(None),
             output_tx: tx,
         });
         self.handles.lock().push((
@@ -686,12 +696,25 @@ async fn osc7501_pinned_grammar_er3_vectors_and_recorded_fixtures() {
         "idle"
     );
 
-    // Oversized body (>1017 bytes) containing embedded ESC]7501;state=done\x07 -> discarded; subsequent valid sequence parses
+    // Oversized body (>1017 bytes: 14 + 1004 = 1018) containing embedded ESC]7501;state=done\x07 ->
+    // stays in IgnoreOsc until terminator; embedded sequence must NOT emit `done`.
     let mut oversized = Vec::from(&b"\x1b]7501;state=working:"[..]);
-    oversized.extend(std::iter::repeat_n(b'x', 1000));
+    oversized.extend(std::iter::repeat_n(b'x', 1004));
     oversized.extend_from_slice(b"\x1b]7501;state=done\x07");
-    oversized.extend_from_slice(b"\x1b]7501;state=working\x07");
     pty.output_tx.send(oversized).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (_, body) = h
+        .http("GET", "/sessions/s1/state", Some(&auto_tok), None)
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["state"],
+        "idle"
+    );
+
+    // Subsequent valid sequence parses cleanly after terminator.
+    pty.output_tx
+        .send(b"\x1b]7501;state=working\x07".to_vec())
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     let (_, body) = h
         .http("GET", "/sessions/s1/state", Some(&auto_tok), None)
@@ -1352,14 +1375,20 @@ async fn real_pty_foreground_and_dead_session_floor_refusal() {
     ws2.send(tungstenite::Message::Binary(b"exit\r".to_vec().into()))
         .await
         .unwrap();
-    let _ = ws2.close(None).await;
-
-    for _ in 0..40 {
-        if !sess.is_alive() {
-            break;
+    // Keep ws2 open until the shell exits so detach does not drop the input chunk.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ws_open = true;
+    while sess.is_alive() && Instant::now() < deadline {
+        if ws_open {
+            match tokio::time::timeout(Duration::from_millis(50), ws2.next()).await {
+                Ok(None) | Ok(Some(Err(_))) => ws_open = false,
+                Ok(Some(Ok(_))) | Err(_) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let _ = ws2.close(None).await;
     assert!(!sess.is_alive());
 
     // 1. Direct evaluation of the dead real-PTY SessionView must refuse (never Granted).
@@ -1389,18 +1418,70 @@ async fn real_pty_foreground_and_dead_session_floor_refusal() {
         }
     ));
 
-    // 2. HTTP floor request after self-exit must never grant (401 once forgotten, or 200 refused).
+    // 2. HTTP automation routes on a dead session deterministically return 401.
+    let (st_state, _) = http("GET", "/sessions/real1/state", Some(&tok3), None).await;
+    assert_eq!(st_state, 401);
     let fbody2 = serde_json::to_string(
         &json!({"request_id":"real-dead-1","text_sha256":"a".repeat(64),"text_len":5}),
     )
     .unwrap();
-    let (st, resp2) = http("POST", "/sessions/real1/floor", Some(&tok3), Some(&fbody2)).await;
-    assert!(
-        st == 401
-            || (st == 200
-                && serde_json::from_str::<Value>(&resp2).unwrap()["decision"] == "refused")
-    );
+    let (st, _) = http("POST", "/sessions/real1/floor", Some(&tok3), Some(&fbody2)).await;
+    assert_eq!(st, 401);
 
     let _ = stop_tx.send(());
     let _ = served.await;
+}
+
+#[tokio::test]
+async fn dead_session_returns_401_after_self_exit_and_admin_kill() {
+    let h = FloorHarness::start(Duration::from_secs(300)).await;
+    h.create_session("s1").await;
+    let pty = h.spawner.handle_for("s1");
+    let tok = h.mint_automation("s1").await;
+    let name = openab_pty::SessionName::parse("s1").unwrap();
+    let sess = h.manager.get(&name).unwrap();
+
+    // Alive session accepts state/floor.
+    let (st, _) = h.http("GET", "/sessions/s1/state", Some(&tok), None).await;
+    assert_eq!(st, 200);
+
+    // Simulate child self-exit (token remains in AutomationTokenStore until revoked/replaced).
+    pty.simulate_exit(0);
+    for _ in 0..40 {
+        if !sess.is_alive() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!sess.is_alive());
+
+    // Self-exited dead session -> deterministic 401 on both GET /state and POST /floor.
+    let floor_body = serde_json::to_string(
+        &json!({"request_id": "dead-1", "text_sha256": "a".repeat(64), "text_len": 5}),
+    )
+    .unwrap();
+    let (st, _) = h.http("GET", "/sessions/s1/state", Some(&tok), None).await;
+    assert_eq!(st, 401);
+    let (st, _) = h
+        .http("POST", "/sessions/s1/floor", Some(&tok), Some(&floor_body))
+        .await;
+    assert_eq!(st, 401);
+
+    // Admin kill on a live session -> deterministic 401 on both GET /state and POST /floor.
+    h.create_session("s2").await;
+    let tok2 = h.mint_automation("s2").await;
+    let admin_cred = h.admin_credential.clone();
+    let (st, _) = h
+        .http("DELETE", "/admin/sessions/s2", Some(&admin_cred), None)
+        .await;
+    assert_eq!(st, 200);
+
+    let (st, _) = h.http("GET", "/sessions/s2/state", Some(&tok2), None).await;
+    assert_eq!(st, 401);
+    let (st, _) = h
+        .http("POST", "/sessions/s2/floor", Some(&tok2), Some(&floor_body))
+        .await;
+    assert_eq!(st, 401);
+
+    h.shutdown().await;
 }

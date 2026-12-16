@@ -656,6 +656,7 @@ impl AutomationVerifier {
         &self,
         session: &SessionName,
         current_generation: Generation,
+        alive: bool,
         presented: &[u8],
         source: Option<&str>,
     ) -> Result<AutomationGrant, Error> {
@@ -675,7 +676,7 @@ impl AutomationVerifier {
         let gen_ok = stored.generation == current_generation;
         let ttl_ok = now < stored.expires_at;
 
-        if hash_ok && gen_ok && ttl_ok {
+        if hash_ok && gen_ok && ttl_ok && alive {
             Ok(AutomationGrant {
                 session: session.clone(),
                 generation: stored.generation,
@@ -687,8 +688,10 @@ impl AutomationVerifier {
                 "hash_mismatch"
             } else if !gen_ok {
                 "generation_mismatch"
-            } else {
+            } else if !ttl_ok {
                 "expired"
+            } else {
+                "session_dead"
             };
             drop(guard);
             self.record_failure(session, current_generation, source, reason);
@@ -968,29 +971,58 @@ mod tests {
             .unwrap();
         assert!(matches!(err, Error::AuditUnavailable(_)));
         assert!(verifier
-            .verify(&name, Generation(1), b"oab_aut_anything", None)
+            .verify(&name, Generation(1), true, b"oab_aut_anything", None)
             .is_err());
 
         // Succeed on mint
         sink.fail.store(false, Ordering::SeqCst);
         let minted = store.mint_for_session(name.clone(), Generation(1)).unwrap();
         assert!(verifier
-            .verify(&name, Generation(1), minted.plaintext.as_bytes(), None)
+            .verify(
+                &name,
+                Generation(1),
+                true,
+                minted.plaintext.as_bytes(),
+                None
+            )
             .is_ok());
+
+        // Dead session fails verification even with a valid token
+        assert!(verifier
+            .verify(
+                &name,
+                Generation(1),
+                false,
+                minted.plaintext.as_bytes(),
+                None
+            )
+            .is_err());
 
         // Fail audit on revoke -> returns AuditUnavailable, token remains valid
         sink.fail.store(true, Ordering::SeqCst);
         let err = store.revoke(&name).unwrap_err();
         assert!(matches!(err, Error::AuditUnavailable(_)));
         assert!(verifier
-            .verify(&name, Generation(1), minted.plaintext.as_bytes(), None)
+            .verify(
+                &name,
+                Generation(1),
+                true,
+                minted.plaintext.as_bytes(),
+                None
+            )
             .is_ok());
 
         // Succeed on revoke -> token removed
         sink.fail.store(false, Ordering::SeqCst);
         store.revoke(&name).unwrap();
         assert!(verifier
-            .verify(&name, Generation(1), minted.plaintext.as_bytes(), None)
+            .verify(
+                &name,
+                Generation(1),
+                true,
+                minted.plaintext.as_bytes(),
+                None
+            )
             .is_err());
     }
 }
