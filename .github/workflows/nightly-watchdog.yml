@@ -10,6 +10,10 @@ name: nightly watchdog
 on:
   schedule:
     - cron: '15 9,15,21 * * *'
+  workflow_run:
+    workflows: ['nightly images']
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -23,6 +27,7 @@ concurrency:
 
 jobs:
   watchdog:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
