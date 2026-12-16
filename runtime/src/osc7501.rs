@@ -12,9 +12,10 @@
 //!   - Any other `ESC` inside the body (not followed by `\`) aborts the
 //!     in-progress sequence as truncated; if followed by `]`, a new OSC
 //!     sequence begins immediately.
-//!   - An `ESC` inside the `7501;` prefix (`OscPrefix`) intentionally fails
-//!     closed by transitioning to `IgnoreOscEsc` (ignoring until terminator)
-//!     rather than restarting a fresh OSC sequence.
+//!   - An `ESC` inside the `7501;` prefix (`OscPrefix`) aborts the prefix by
+//!     transitioning to `IgnoreOscEsc`, which terminates on `\` (`ST`),
+//!     restarts a fresh OSC sequence on `]`, or returns to `Ground` on any
+//!     other non-`ESC` byte.
 //! - Truncation bounds (matching `vte` in shepherd `19a5370`):
 //!   - Total `vte` param + `;` separator bytes (`"7501;"` + body) must be `< 1023`,
 //!     so `body` is at most [`MAX_BODY_BYTES`] (1017) bytes.
@@ -269,7 +270,8 @@ impl Osc7501Parser {
                         self.state = ParseState::Ground;
                     }
                     ESC => {
-                        // Fail-closed: discard until terminator rather than restarting OSC.
+                        // Abort the partial prefix: `IgnoreOscEsc` ends on `\`, restarts on `]`,
+                        // stays in `Esc` on `ESC`, or falls back to `Ground`.
                         self.state = ParseState::IgnoreOscEsc;
                     }
                     b if b == OSC_PREFIX[matched] => {
@@ -345,6 +347,7 @@ impl Osc7501Parser {
                 }
                 None
             }
+            // Post-ESC state for both `IgnoreOsc` and aborted `OscPrefix` sequences.
             ParseState::IgnoreOscEsc => {
                 match byte {
                     b'\\' => self.state = ParseState::Ground,
@@ -624,5 +627,16 @@ mod tests {
         let events = parser.process_with_events(&stream, t0);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].state, AgentState::Done);
+    }
+
+    #[test]
+    fn esc_inside_prefix_restarts_osc_on_closing_bracket() {
+        let mut parser = Osc7501Parser::new();
+        let t0 = Instant::now();
+
+        let events = parser.process_with_events(b"\x1b]75\x1b]7501;state=idle\x07", t0);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, AgentState::Idle);
+        assert_eq!(events[0].kind, None);
     }
 }

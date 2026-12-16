@@ -881,10 +881,12 @@ no Shepherd automation credential, and no PTY write path):
   ```
   `kind` is omitted when absent; `state_age_ms` and
   `human_presence.last_input_age_ms` are `null` before any report or human
-  input. Error responses: `401` on missing/invalid/non-admin credential (or
-  `429` when source backoff is active), `404` on unknown session, and `405` on
-  non-`GET`/`HEAD` methods. It is never exposed on the loopback tools listener
-  (`/mcp`) or to the session's own shell.
+  input. Error responses: `400` on invalid session name, `401` on
+  missing/invalid/non-admin credential (`413` on oversized credential, `429`
+  when source backoff is active, `503` when verification concurrency is busy),
+  `404` on unknown session, and `405` on non-`GET`/`HEAD` methods. It is
+  never exposed on the loopback tools listener (`/mcp`) or to the session's
+  own shell.
 - **OSC 7501 grammar** (pinned to `openabdev/openab-shepherd` commit
   `19a5370cc86181fb14789fe22bd5151b7b405832`, `docs/adr/native-core.md#L118-L135`):
   - `ESC ] 7501 ; <body>` terminated by `BEL` (`0x07`) or `ST` (`ESC \`).
@@ -901,9 +903,10 @@ no Shepherd automation credential, and no PTY write path):
   - Reported states: `idle`, `working`, `done`, `blocked`, `error`, `other`
     (for any other well-formed `state` word), or `unknown` (before any valid
     report or after `restart_in_place`).
-  - `kind` is retained only when `state` is `blocked`, mapping `permission`,
-    `question`, `auth`, `other`, or any other valid `kind` word to `other`
-    (omitted when no `kind` was sent or for any non-`blocked` state).
+  - `kind` is retained only when `state` is `blocked`: `permission`,
+    `question`, `auth`, and `other` are preserved; any other valid `kind` word
+    maps to `other` (omitted when no `kind` was sent or for any
+    non-`blocked` state).
   - **Untrusted self-report:** `state` and `kind` come from the child PTY
     stream and are untrusted self-reports; consumers MUST NOT auto-kill,
     takeover, or make privileged decisions based on reported state alone.
