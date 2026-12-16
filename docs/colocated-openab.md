@@ -64,12 +64,21 @@ flowchart LR
   secrets -.-> ts
 ```
 
-What the two containers share is `/workspace` and the network namespace, and
-nothing else: each has its own `/tmp`, its own secret, and its own process
-tree. On ECS there is also an `init-perms` container that chowns the volumes
-and exits, because Fargate has no `fsGroup`. Read the
-[trust model](#trust-model) before deploying. The shared tree is the point of
-the shape, and it is also its attack surface.
+What the two containers share is `/workspace`, the dedicated ACP socket volume
+(`/run/openab-agent`), and the network namespace, and nothing else: each has its
+own `/tmp`, its own secret, and its own process tree. On ECS there is also an
+`init-perms` container that chowns the volumes and exits, because Fargate has no
+`fsGroup`. Read the [trust model](#trust-model) before deploying. The shared
+tree is the point of the shape, and it is also its attack surface.
+
+Because `openab` and `openab-pty` run as the same uid (`1000`), a peer
+connecting to the ACP socket is authenticated by uid (`SO_PEERCRED` /
+`getpeereid`); preamble `env` is validated against `is_env_name` and scrubbed
+so it cannot override allowlisted, `LD_*`/`DYLD_*`/`PTY_*`,
+interpreter-injection (`NODE_OPTIONS`, `PYTHONPATH`, etc.), or `PTY_FORWARD_*`
+target variables. During runtime shutdown, any connection still mid-preamble
+observes the shutdown signal immediately (bounded by `PREAMBLE_TIMEOUT` = 5s
+at most).
 
 ## What was measured
 
@@ -330,19 +339,22 @@ merge rather than a collision.
 
 ## Sizing
 
-Connect's PTY-only ECS default is 1024 CPU / 2048 MB. The broker adds itself
-plus one `kiro-cli acp` process tree per pooled session, up to
-`[pool].max_sessions`:
+Connect's PTY-only ECS default is 1024 CPU / 2048 MB. With the Unix-socket ACP
+broker, `openab-pty` spawns both the terminal sessions (`PTY_MAX_SESSIONS`) and
+the bot's `kiro-cli acp` sessions (`PTY_ACP_MAX_AGENTS`), while `openab` runs only
+the lightweight Rust bot process:
 
 ```
-memory ≈ terminal baseline + broker + max_sessions × (one kiro-cli acp session)
+memory(openab-pty) ≈ terminal baseline + PTY_MAX_SESSIONS × (terminal session) + PTY_ACP_MAX_AGENTS × (one kiro-cli acp session)
 ```
 
-`kiro-with-pty.yaml` uses **2048 CPU / 4096 MB** with `max_sessions = 2`, and
-that is the floor to raise a client's default to when the bot is enabled. On
-k8s, `pod-with-openab.yaml` gives the `openab` container a 2 GiB limit for the
-same two sessions. The per-session figure has not been measured. Raise
-`max_sessions` together with the limit, never alone.
+`kiro-with-pty.yaml` uses **2048 CPU / 4096 MB** at the task level with
+`PTY_ACP_MAX_AGENTS = 2`, and that is the floor to raise a client's default to
+when the bot is enabled. On k8s, `pod-with-openab.yaml` gives `openab-pty` a
+`2 GiB` limit (`512 MiB` request) for `PTY_ACP_MAX_AGENTS = 2` alongside terminal
+sessions, and gives `openab` a `512 MiB` limit (`128 MiB` request). The
+per-session figure has not been measured. Raise `PTY_ACP_MAX_AGENTS` (and
+`[pool].max_sessions`) together with `openab-pty`'s memory limit, never alone.
 
 ## Variant B: two pods
 
@@ -406,8 +418,8 @@ shared.
 - **Merging the two processes, or attaching the PTY to an ACP process.** Per
   the ADR, the runtimes share files, never processes.
 - **Live-PTY delivery of control-plane delegations** (phase 2).
-- **Runtime changes.** Nothing here required one; a client offering this shape
-  needs only the manifests.
+- **Live k8s / ECS Fargate socket round-trip measurement.** Tracked on `#83`
+  together with `openabdev/openab#1586`.
 
 Credit: the structure of this page, the variant-B sketch and the first version
 of the tests come from openabdev/openab-pty#63 by @Reese-max.

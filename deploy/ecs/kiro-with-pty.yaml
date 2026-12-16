@@ -25,11 +25,12 @@ metadata:
 # broker itself with a backoff loop; switch to a container `restartPolicy` once
 # ecsctl supports it (oablab/ecsctl#60).
 #
-# Both openab and openab-pty mount `workspace` -- and nothing else in common;
-# each has its own /tmp. /workspace is the trust boundary to understand before
-# deploying this: a terminal session can read and write anything the agent can,
-# including config the agent's kiro-cli will execute, and vice versa. One trust
-# zone, by design. See docs/colocated-openab.md.
+# Both openab and openab-pty mount `workspace` and the dedicated `acp-socket`
+# volume (`/run/openab-agent`) -- and nothing else in common; each has its own
+# /tmp. /workspace is the trust boundary to understand before deploying this: a
+# terminal session can read and write anything the agent can, including config
+# the agent's kiro-cli will execute, and vice versa. One trust zone, by design.
+# See docs/colocated-openab.md.
 #
 # Replace: subnets, securityGroups, role ARN, secret ARNs, the Discord channel,
 # and the tailscale hostname.

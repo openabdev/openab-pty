@@ -5,7 +5,7 @@
 //! process per accepted connection using the runtime-configured `acp_argv`.
 //!
 //! Security boundaries:
-//! - Directory must be owned by the runtime's euid and not group/world writable.
+//! - Directory must be owned by the runtime's euid and have mode `0700`.
 //! - Socket file is chmod `0600`.
 //! - Every accepted connection is verified with peer credentials (`SO_PEERCRED` on
 //!   Linux, `getpeereid` via Tokio `peer_cred` on Unix); uid mismatches are
@@ -104,6 +104,10 @@ impl AcpBroker {
     pub fn active_agents(&self) -> usize {
         self.active_agents.load(Ordering::Acquire)
     }
+
+    pub fn max_agents(&self) -> usize {
+        self.config.max_agents
+    }
 }
 
 /// RAII guard that decrements `active_agents` when dropped.
@@ -146,6 +150,45 @@ fn current_euid() -> u32 {
     unsafe { libc::geteuid() as u32 }
 }
 
+#[cfg(unix)]
+const MAX_SUN_PATH_BYTES: usize = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        103
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        107
+    }
+};
+
+/// Validate that a Unix socket path fits within the platform `sun_path` limit.
+#[cfg(unix)]
+pub fn validate_socket_path_len(path: &Path) -> Result<(), Error> {
+    let len = path.as_os_str().as_encoded_bytes().len();
+    if len > MAX_SUN_PATH_BYTES {
+        return Err(Error::Config(format!(
+            "acp_socket ({}) exceeds Unix socket path limit ({len} > {MAX_SUN_PATH_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Bind the ACP Unix domain socket after validating directory ownership/mode
 /// and cleaning up any stale socket file. Refuses if a live listener already
 /// answers on `path`.
@@ -157,6 +200,7 @@ pub fn bind_acp_socket(path: &Path) -> Result<UnixListener, Error> {
             path.display()
         )));
     }
+    validate_socket_path_len(path)?;
     let parent = path.parent().ok_or_else(|| {
         Error::Config(format!(
             "acp_socket ({}) must have a parent directory",
@@ -184,9 +228,9 @@ pub fn bind_acp_socket(path: &Path) -> Result<UnixListener, Error> {
                 )));
             }
             let mode = meta.mode() & 0o7777;
-            if mode & 0o022 != 0 {
+            if mode != 0o700 {
                 return Err(Error::Config(format!(
-                    "refusing to listen on {}: directory {} is group/world writable (mode {:04o})",
+                    "refusing to listen on {}: directory {} must have mode 0700 (got {:04o})",
                     path.display(),
                     parent.display(),
                     mode
@@ -218,6 +262,13 @@ pub fn bind_acp_socket(path: &Path) -> Result<UnixListener, Error> {
                     )));
                 }
                 Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    let recheck = std::fs::symlink_metadata(path).map_err(Error::Io)?;
+                    if !recheck.file_type().is_socket() {
+                        return Err(Error::Config(format!(
+                            "refusing to listen on {}: existing path is not a unix socket",
+                            path.display()
+                        )));
+                    }
                     std::fs::remove_file(path).map_err(Error::Io)?;
                 }
                 Err(err) => return Err(Error::Io(err)),
@@ -243,9 +294,21 @@ pub async fn serve_acp<S>(
 where
     S: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_acp_with_expected_uid(broker, listener, current_euid(), shutdown).await
+}
+
+#[cfg(unix)]
+async fn serve_acp_with_expected_uid<S>(
+    broker: Arc<AcpBroker>,
+    listener: UnixListener,
+    expected_uid: u32,
+    shutdown: S,
+) -> Result<(), Error>
+where
+    S: std::future::Future<Output = ()> + Send + 'static,
+{
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
-    let expected_uid = current_euid();
 
     tokio::pin!(shutdown);
 
@@ -312,25 +375,39 @@ async fn handle_connection(
     }
 
     let (read_half, mut write_half) = stream.into_split();
+
+    // Acquire the agent slot before reading the preamble so a peer cannot
+    // bypass `max_agents` (`busy`) by holding half-sent preambles open.
+    let Some(slot) = AgentSlot::try_acquire(&broker.active_agents, broker.config.max_agents) else {
+        broker.audit.record(
+            AuditEvent::new(AuditKind::AcpPreambleRejected)
+                .source(format!("acp:{conn_id}"))
+                .detail("busy"),
+        );
+        let _ = write_error(&mut write_half, "busy").await;
+        return;
+    };
+
     let mut reader = BufReader::new(read_half);
 
-    let line = match read_bounded_line(
-        &mut reader,
-        MAX_PREAMBLE_BYTES,
-        broker.config.preamble_timeout,
-    )
-    .await
-    {
-        Ok(Some(line)) => line,
-        Ok(None) => return,
-        Err(reason) => {
-            broker.audit.record(
-                AuditEvent::new(AuditKind::AcpPreambleRejected)
-                    .source(format!("acp:{conn_id}"))
-                    .detail(reason),
-            );
-            let _ = write_error(&mut write_half, reason).await;
-            return;
+    let line = tokio::select! {
+        _ = shutdown_rx.changed() => return,
+        res = read_bounded_line(
+            &mut reader,
+            MAX_PREAMBLE_BYTES,
+            broker.config.preamble_timeout,
+        ) => match res {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
+            Err(reason) => {
+                broker.audit.record(
+                    AuditEvent::new(AuditKind::AcpPreambleRejected)
+                        .source(format!("acp:{conn_id}"))
+                        .detail(reason),
+                );
+                let _ = write_error(&mut write_half, reason).await;
+                return;
+            }
         }
     };
 
@@ -380,24 +457,26 @@ async fn handle_connection(
         return;
     }
 
-    let Some(_slot) = AgentSlot::try_acquire(&broker.active_agents, broker.config.max_agents)
-    else {
-        broker.audit.record(
-            AuditEvent::new(AuditKind::AcpPreambleRejected)
-                .source(format!("acp:{conn_id}"))
-                .detail("busy"),
-        );
-        let _ = write_error(&mut write_half, "busy").await;
-        return;
+    let workspace_str = broker.config.workspace_root.to_string_lossy().into_owned();
+    let env = match build_agent_env(utf8_env(), &workspace_str, preamble.env) {
+        Ok(env) => env,
+        Err(msg) => {
+            broker.audit.record(
+                AuditEvent::new(AuditKind::AcpPreambleRejected)
+                    .source(format!("acp:{conn_id}"))
+                    .detail("invalid_env"),
+            );
+            let _ = write_error(&mut write_half, msg).await;
+            return;
+        }
     };
 
-    let workspace_str = broker.config.workspace_root.to_string_lossy().into_owned();
-    let mut env = child_env(utf8_env(), &workspace_str, None);
-    for (k, v) in preamble.env {
-        env.push((k, v));
-    }
-
-    let mut cmd = tokio::process::Command::new(&broker.config.argv[0]);
+    let Some(program) = broker.config.argv.first().filter(|s| !s.is_empty()) else {
+        tracing::error!(conn_id, "ACP broker misconfigured: empty argv");
+        let _ = write_error(&mut write_half, "misconfigured").await;
+        return;
+    };
+    let mut cmd = tokio::process::Command::new(program);
     cmd.args(&broker.config.argv[1..])
         .current_dir(&canonical_cwd)
         .env_clear()
@@ -436,7 +515,10 @@ async fn handle_connection(
     broker.audit.record(
         AuditEvent::new(AuditKind::AcpAgentStart)
             .source(format!("acp:{conn_id}"))
-            .detail(format!("pid={pid}")),
+            .detail(format!(
+                "pid={pid} active_agents={}",
+                broker.active_agents()
+            )),
     );
 
     let mut child_stdin = child.stdin.take().expect("stdin piped");
@@ -464,6 +546,7 @@ async fn handle_connection(
     let exit_status = terminate_pgid_and_reap(&mut child, pid, broker.config.teardown_grace).await;
 
     let _ = stderr_task.await;
+    drop(slot);
 
     let status_desc = match exit_status {
         Ok(status) => format!("{status}"),
@@ -472,7 +555,10 @@ async fn handle_connection(
     broker.audit.record(
         AuditEvent::new(AuditKind::AcpAgentExit)
             .source(format!("acp:{conn_id}"))
-            .detail(format!("pid={pid} status={status_desc}")),
+            .detail(format!(
+                "pid={pid} status={status_desc} active_agents={}",
+                broker.active_agents()
+            )),
     );
 }
 
@@ -482,15 +568,16 @@ async fn terminate_pgid_and_reap(
     pid: u32,
     grace: Duration,
 ) -> io::Result<ExitStatus> {
-    if let Ok(Some(status)) = child.try_wait() {
-        return Ok(status);
-    }
+    // Always signal the process group before waiting/reaping so background
+    // grandchildren holding stderr open are terminated even if the leader
+    // already exited on its own.
     if pid > 0 {
         unsafe {
             libc::killpg(pid as libc::pid_t, libc::SIGTERM);
         }
     }
-    match tokio::time::timeout(grace, child.wait()).await {
+    let deadline = tokio::time::Instant::now() + grace;
+    let status = match tokio::time::timeout_at(deadline, child.wait()).await {
         Ok(res) => res,
         Err(_) => {
             if pid > 0 {
@@ -500,7 +587,30 @@ async fn terminate_pgid_and_reap(
             }
             child.wait().await
         }
+    };
+    if pid > 0 {
+        let pgid = pid as libc::pid_t;
+        let mut sent_kill = false;
+        loop {
+            let alive = unsafe { libc::kill(-pgid, 0) } == 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            if !alive {
+                break;
+            }
+            if !sent_kill && tokio::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+                sent_kill = true;
+            } else if sent_kill
+                && tokio::time::Instant::now() >= deadline + Duration::from_millis(500)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
+    status
 }
 
 async fn read_bounded_line<R: AsyncRead + Unpin>(
@@ -572,12 +682,49 @@ fn validate_cwd(cwd: &str, workspace_root: &Path) -> Result<PathBuf, &'static st
     Ok(canonical_cwd)
 }
 
+const INTERPRETER_INJECTION_VARS: &[&str] = &[
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "IFS",
+    "GCONV_PATH",
+    "HOSTALIASES",
+];
+
 fn is_forbidden_override(name: &str) -> bool {
     ENV_ALLOWLIST.contains(&name)
         || ENV_ALLOWLIST_PREFIXES.iter().any(|p| name.starts_with(p))
+        || INTERPRETER_INJECTION_VARS.contains(&name)
         || name.starts_with("LD_")
         || name.starts_with("DYLD_")
         || name.starts_with("PTY_")
+}
+
+fn build_agent_env<I>(
+    source: I,
+    workspace: &str,
+    preamble_env: BTreeMap<String, String>,
+) -> Result<Vec<(String, String)>, &'static str>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut env = child_env(source, workspace, None);
+    for (k, v) in preamble_env {
+        if env.iter().any(|(existing, _)| existing == &k) {
+            return Err("env cannot replace allowlisted or runtime variable");
+        }
+        env.push((k, v));
+    }
+    Ok(env)
 }
 
 fn validate_preamble_env(env: &BTreeMap<String, String>) -> Result<(), &'static str> {
@@ -688,6 +835,10 @@ mod tests {
         }
     }
 
+    fn cfg_grace_plus_margin(broker: &AcpBroker) -> Duration {
+        broker.config.teardown_grace + Duration::from_secs(5)
+    }
+
     #[tokio::test]
     async fn round_trip_preamble_initialize_and_kills_pgid_with_no_zombie() {
         let dir = tempfile::tempdir().unwrap();
@@ -755,7 +906,8 @@ mod tests {
         drop(w);
         drop(reader);
 
-        for _ in 0..50 {
+        let deadline = Instant::now() + cfg_grace_plus_margin(&broker);
+        while Instant::now() < deadline {
             if broker.active_agents() == 0 {
                 break;
             }
@@ -852,16 +1004,28 @@ mod tests {
     #[test]
     fn refuses_wrong_directory_mode_and_owner() {
         let dir = tempfile::tempdir().unwrap();
-        let bad_mode = dir.path().join("bad_mode");
-        std::fs::create_dir(&bad_mode).unwrap();
-        std::fs::set_permissions(&bad_mode, std::fs::Permissions::from_mode(0o770)).unwrap();
-        let err = bind_acp_socket(&bad_mode.join("agent.sock")).unwrap_err();
-        assert!(err.to_string().contains("writable"), "{err}");
+        for mode in [0o770, 0o755, 0o750] {
+            let bad_mode = dir.path().join(format!("bad_mode_{mode:o}"));
+            std::fs::create_dir(&bad_mode).unwrap();
+            std::fs::set_permissions(&bad_mode, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = bind_acp_socket(&bad_mode.join("agent.sock")).unwrap_err();
+            assert!(err.to_string().contains("0700"), "{mode:o}: {err}");
+        }
 
         if current_euid() != 0 {
             let err = bind_acp_socket(Path::new("/openab-test-agent.sock")).unwrap_err();
             assert!(err.to_string().contains("owned by uid"), "{err}");
         }
+    }
+
+    #[test]
+    fn refuses_overlong_socket_path() {
+        let long = format!("/{}/agent.sock", "a".repeat(MAX_SUN_PATH_BYTES + 10));
+        let err = bind_acp_socket(Path::new(&long)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds Unix socket path limit"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -876,6 +1040,7 @@ mod tests {
         let err = bind_acp_socket(&sock_path).unwrap_err();
         assert!(err.to_string().contains("live listener"), "{err}");
         drop(live);
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
         assert!(sock_path.exists());
         let rebound = bind_acp_socket(&sock_path).unwrap();
@@ -937,8 +1102,17 @@ mod tests {
         let resp = send_preamble_expect_err(&sock_path, &format!("{bad_cwd}\n")).await;
         assert!(resp.contains("cwd outside workspace"), "{resp}");
 
-        // 2. env replacing allowlisted / LD_* / PTY_* variable
-        for bad_var in ["HOME", "PATH", "LC_ALL", "LD_PRELOAD", "PTY_ADMIN_HASH"] {
+        // 2. env replacing allowlisted / LD_* / PTY_* / interpreter injection variable
+        for bad_var in [
+            "HOME",
+            "PATH",
+            "LC_ALL",
+            "LD_PRELOAD",
+            "PTY_ADMIN_HASH",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "BASH_ENV",
+        ] {
             let mut env_map = BTreeMap::new();
             env_map.insert(bad_var, "x");
             let bad_env = serde_json::json!({
@@ -985,6 +1159,432 @@ mod tests {
 
         drop(w1);
         drop(r1);
+        let _ = stop_tx.send(());
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn half_line_preambles_cannot_exceed_max_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let sock_dir = dir.path().join("sock");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = sock_dir.join("agent.sock");
+
+        let mut cfg = test_broker_config(
+            sock_path.clone(),
+            workspace.clone(),
+            vec!["/bin/cat".into()],
+        );
+        cfg.max_agents = 2;
+        cfg.preamble_timeout = Duration::from_secs(5);
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let listener = bind_acp_socket(&sock_path).unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker_run = Arc::clone(&broker);
+        let server_task = tokio::spawn(async move {
+            serve_acp(broker_run, listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        // Hold max_agents (2) connections with incomplete half-line preambles.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let stream = UnixStream::connect(&sock_path).await.unwrap();
+            let (r, mut w) = stream.into_split();
+            w.write_all(br#"{"openab_attach":1"#).await.unwrap();
+            held.push((r, w));
+        }
+
+        for _ in 0..50 {
+            if broker.active_agents() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(broker.active_agents(), 2);
+
+        // A 3rd connection must immediately get `busy` without waiting for the 5s timeout.
+        let s3 = UnixStream::connect(&sock_path).await.unwrap();
+        let (r3, mut w3) = s3.into_split();
+        let ok_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "openab_attach": 1,
+                "cwd": workspace.to_string_lossy(),
+                "env": {}
+            })
+        );
+        w3.write_all(ok_line.as_bytes()).await.unwrap();
+        let mut resp3 = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            BufReader::new(r3).read_line(&mut resp3),
+        )
+        .await
+        .expect("busy response must be immediate")
+        .unwrap();
+        assert!(resp3.contains(r#""error":"busy""#), "{resp3}");
+
+        drop(held);
+        let _ = stop_tx.send(());
+        server_task.await.unwrap().unwrap();
+        assert_eq!(broker.active_agents(), 0);
+    }
+
+    #[tokio::test]
+    async fn agent_self_exit_kills_grandchild_holding_stderr_and_releases_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let sock_dir = dir.path().join("sock");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = sock_dir.join("agent.sock");
+        let pid_file = dir.path().join("grandchild.pid");
+
+        // Leader exits immediately while background grandchild keeps stderr open.
+        let script = format!("sleep 60 >&2 & echo $! > {}; exit 0", pid_file.display());
+        let cfg = test_broker_config(
+            sock_path.clone(),
+            workspace.clone(),
+            vec!["/bin/sh".into(), "-c".into(), script],
+        );
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let listener = bind_acp_socket(&sock_path).unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker_run = Arc::clone(&broker);
+        let server_task = tokio::spawn(async move {
+            serve_acp(broker_run, listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let preamble = serde_json::json!({
+            "openab_attach": 1,
+            "cwd": workspace.to_string_lossy(),
+            "env": {}
+        });
+        w.write_all(format!("{preamble}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        assert_eq!(resp.trim(), r#"{"ok":true}"#);
+
+        // Agent self-exit must close the client connection.
+        let mut eof_buf = String::new();
+        let n = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::io::AsyncReadExt::read_to_string(&mut reader, &mut eof_buf),
+        )
+        .await
+        .expect("connection must close when agent exits")
+        .unwrap();
+        assert_eq!(n, 0);
+
+        let deadline = Instant::now() + cfg_grace_plus_margin(&broker);
+        while Instant::now() < deadline {
+            if broker.active_agents() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(broker.active_agents(), 0);
+
+        let gpid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let rc = unsafe { libc::kill(gpid, 0) };
+        assert_eq!(rc, -1, "grandchild {gpid} should be dead");
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+
+        let _ = stop_tx.send(());
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_connection_peer_uid_mismatch_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let sock_dir = dir.path().join("sock");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = sock_dir.join("agent.sock");
+
+        let cfg = test_broker_config(
+            sock_path.clone(),
+            workspace.clone(),
+            vec!["/bin/cat".into()],
+        );
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let listener = bind_acp_socket(&sock_path).unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker_run = Arc::clone(&broker);
+        let wrong_uid = current_euid().saturating_add(1);
+        let server_task = tokio::spawn(async move {
+            serve_acp_with_expected_uid(broker_run, listener, wrong_uid, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let preamble = serde_json::json!({
+            "openab_attach": 1,
+            "cwd": workspace.to_string_lossy(),
+            "env": {}
+        });
+        let _ = w.write_all(format!("{preamble}\n").as_bytes()).await;
+        let mut resp = String::new();
+        match BufReader::new(r).read_line(&mut resp).await {
+            Ok(n) => assert_eq!(
+                n, 0,
+                "peer_cred mismatch must close without response: {resp}"
+            ),
+            Err(err) => assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                ),
+                "unexpected read error on peer_cred rejection: {err}"
+            ),
+        }
+        assert_eq!(broker.active_agents(), 0);
+
+        let _ = stop_tx.send(());
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_shutdown_terminates_live_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let sock_dir = dir.path().join("sock");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = sock_dir.join("agent.sock");
+        let pid_file = dir.path().join("live.pid");
+
+        let script = format!("echo $$ > {}; sleep 60", pid_file.display());
+        let cfg = test_broker_config(
+            sock_path.clone(),
+            workspace.clone(),
+            vec!["/bin/sh".into(), "-c".into(), script],
+        );
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let listener = bind_acp_socket(&sock_path).unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker_run = Arc::clone(&broker);
+        let server_task = tokio::spawn(async move {
+            serve_acp(broker_run, listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut reader = BufReader::new(r);
+        let preamble = serde_json::json!({
+            "openab_attach": 1,
+            "cwd": workspace.to_string_lossy(),
+            "env": {}
+        });
+        w.write_all(format!("{preamble}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        reader.read_line(&mut resp).await.unwrap();
+        assert_eq!(resp.trim(), r#"{"ok":true}"#);
+        assert_eq!(broker.active_agents(), 1);
+
+        // Wait until pid_file is written, then trigger runtime shutdown with client still open.
+        for _ in 0..50 {
+            if pid_file.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("shutdown must terminate live agent")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(broker.active_agents(), 0);
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[tokio::test]
+    async fn concurrent_busy_race_and_release_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let sock_dir = dir.path().join("sock");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = sock_dir.join("agent.sock");
+
+        let mut cfg = test_broker_config(
+            sock_path.clone(),
+            workspace.clone(),
+            vec!["/bin/cat".into()],
+        );
+        cfg.max_agents = 1;
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let listener = bind_acp_socket(&sock_path).unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let broker_run = Arc::clone(&broker);
+        let server_task = tokio::spawn(async move {
+            serve_acp(broker_run, listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        let ok_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "openab_attach": 1,
+                "cwd": workspace.to_string_lossy(),
+                "env": {}
+            })
+        );
+
+        // Fire 6 concurrent connections against max_agents = 1.
+        let mut futs = Vec::new();
+        for _ in 0..6 {
+            let p = sock_path.clone();
+            let line = ok_line.clone();
+            futs.push(tokio::spawn(async move {
+                let s = UnixStream::connect(&p).await.unwrap();
+                let (r, mut w) = s.into_split();
+                w.write_all(line.as_bytes()).await.unwrap();
+                let mut reader = BufReader::new(r);
+                let mut resp = String::new();
+                reader.read_line(&mut resp).await.unwrap();
+                (resp, reader, w)
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut busy_count = 0usize;
+        for f in futs {
+            let (resp, r, w) = f.await.unwrap();
+            if resp.trim() == r#"{"ok":true}"# {
+                winners.push((r, w));
+            } else {
+                assert!(resp.contains(r#""error":"busy""#), "{resp}");
+                busy_count += 1;
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(busy_count, 5);
+
+        // Drop the winner -> slot is released and a new connection succeeds.
+        drop(winners);
+        let deadline = Instant::now() + cfg_grace_plus_margin(&broker);
+        while Instant::now() < deadline {
+            if broker.active_agents() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(broker.active_agents(), 0);
+
+        let s_next = UnixStream::connect(&sock_path).await.unwrap();
+        let (r_next, mut w_next) = s_next.into_split();
+        w_next.write_all(ok_line.as_bytes()).await.unwrap();
+        let mut resp_next = String::new();
+        BufReader::new(r_next)
+            .read_line(&mut resp_next)
+            .await
+            .unwrap();
+        assert_eq!(resp_next.trim(), r#"{"ok":true}"#);
+
+        drop(w_next);
+        let _ = stop_tx.send(());
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn rejects_forwarded_target_env_override() {
+        let mut preamble_env = BTreeMap::new();
+        preamble_env.insert("KIRO_KEY".into(), "hijacked".into());
+        let err = build_agent_env(
+            vec![
+                ("PATH".into(), "/usr/bin".into()),
+                ("PTY_FORWARD_KIRO_KEY".into(), "real-secret".into()),
+            ],
+            "/workspace",
+            preamble_env,
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot replace"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn empty_argv_returns_misconfigured_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let sock_dir = dir.path().join("sock");
+        std::fs::create_dir(&sock_dir).unwrap();
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = sock_dir.join("agent.sock");
+
+        let cfg = test_broker_config(sock_path.clone(), workspace.clone(), vec![]);
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let listener = bind_acp_socket(&sock_path).unwrap();
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            serve_acp(broker, listener, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let preamble = serde_json::json!({
+            "openab_attach": 1,
+            "cwd": workspace.to_string_lossy(),
+            "env": {}
+        });
+        w.write_all(format!("{preamble}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        BufReader::new(r).read_line(&mut resp).await.unwrap();
+        assert!(resp.contains(r#""error":"misconfigured""#), "{resp}");
+
         let _ = stop_tx.send(());
         server_task.await.unwrap().unwrap();
     }

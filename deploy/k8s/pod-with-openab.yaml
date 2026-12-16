@@ -114,6 +114,8 @@ spec:
           value: /run/openab-agent/pty/agent.sock
         - name: PTY_ACP_ARGV
           value: '["kiro-cli","acp","--trust-all-tools","--agent","openab-bot"]'
+        # Each kiro-cli acp session is a few hundred MiB; size openab-pty's
+        # memory limit below against PTY_ACP_MAX_AGENTS + PTY_MAX_SESSIONS.
         - name: PTY_ACP_MAX_AGENTS
           value: "2"
       securityContext:
@@ -122,8 +124,8 @@ spec:
         capabilities:
           drop: ["ALL"]
       resources:
-        requests: { memory: 128Mi, cpu: 100m }
-        limits: { memory: 512Mi, cpu: "1" }
+        requests: { memory: 512Mi, cpu: 250m }
+        limits: { memory: 2Gi, cpu: "2" }
       volumeMounts:
         - name: workspace
           mountPath: /workspace
@@ -192,8 +194,6 @@ spec:
             working_dir = "/workspace"
 
             [pool]
-            # Each kiro-cli acp session is a few hundred MiB; size the
-            # container limit below against this.
             max_sessions = 2
             session_ttl_hours = 24
       securityContext:
@@ -202,8 +202,8 @@ spec:
         capabilities:
           drop: ["ALL"]
       resources:
-        requests: { memory: 512Mi, cpu: 250m }
-        limits: { memory: 2Gi, cpu: "2" }
+        requests: { memory: 128Mi, cpu: 100m }
+        limits: { memory: 512Mi, cpu: "1" }
       volumeMounts:
         - name: workspace
           mountPath: /workspace

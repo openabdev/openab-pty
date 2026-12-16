@@ -389,9 +389,18 @@ async fn run(
         let _ = shutdown_tx.send(true);
     });
 
+    #[cfg(unix)]
+    let acp_broker = acp_bound.as_ref().map(|(broker, _)| Arc::clone(broker));
+
     let pty_fut = async {
         if let Some(listener) = listener {
-            let state = AppState::new(manager, verifier, admin, audit, server_config);
+            let mut state = AppState::new(manager, verifier, admin, audit, server_config);
+            #[cfg(unix)]
+            if let Some(broker) = acp_broker {
+                if let Some(state_mut) = Arc::get_mut(&mut state) {
+                    state_mut.acp = Some(broker);
+                }
+            }
             let mut rx = shutdown_rx.clone();
             server::serve_with_tools(state, listener, tools_listener, async move {
                 let _ = rx.wait_for(|&v| v).await;

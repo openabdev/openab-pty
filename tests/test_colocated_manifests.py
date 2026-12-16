@@ -153,6 +153,8 @@ def test_k8s_shares_workspace_and_acp_socket_only():
         env = k8s_env(c[name])
         # Image default is HOME=/workspace; an override must not move it.
         assert env.get("HOME", {"value": "/workspace"})["value"] == "/workspace"
+    assert c["openab-pty"]["resources"]["limits"]["memory"] == "2Gi"
+    assert c["openab"]["resources"]["limits"]["memory"] == "512Mi"
 
 
 def test_k8s_each_secret_has_one_home():

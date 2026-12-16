@@ -534,11 +534,14 @@ fn validate_admission(config: &PtyConfig) -> Result<(), Error> {
         ));
     }
     if !config.acp_socket.is_empty() {
-        if !Path::new(&config.acp_socket).is_absolute() {
+        let sock_path = Path::new(&config.acp_socket);
+        if !sock_path.is_absolute() {
             return Err(Error::Config(
                 "acp_socket must be a non-empty absolute path".into(),
             ));
         }
+        #[cfg(unix)]
+        crate::acp::validate_socket_path_len(sock_path)?;
         if config.acp_argv.is_empty() || config.acp_argv[0].is_empty() {
             return Err(Error::Config(
                 "acp_argv must be a non-empty array when acp_socket is set".into(),
