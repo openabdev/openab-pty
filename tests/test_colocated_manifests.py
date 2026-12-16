@@ -65,10 +65,11 @@ def broker_script(argv: list[str]) -> str:
     return argv[-1]
 
 
-def toml_agent_args(config: str) -> list[str]:
-    m = re.search(r"^\s*args\s*=\s*(\[.*\])\s*$", config, re.MULTILINE)
-    assert m, "config has no [agent] args"
-    return json.loads(m.group(1))
+def toml_agent_transport(config: str) -> tuple[str, str]:
+    tm = re.search(r'^\s*transport\s*=\s*"([^"]+)"\s*$', config, re.MULTILINE)
+    sm = re.search(r'^\s*socket\s*=\s*"([^"]+)"\s*$', config, re.MULTILINE)
+    assert tm and sm, "config must set [agent] transport and socket"
+    return tm.group(1), sm.group(1)
 
 
 def check_broker_script(script: str, config: str) -> None:
@@ -83,10 +84,11 @@ def check_broker_script(script: str, config: str) -> None:
     assert "OPENAB_ACP_ENABLED" not in config and "[mcp]" not in config, (
         "the broker must open no listener: the sidecar exposes every loopback port"
     )
-    # The bot runs its own kiro agent, and that agent ignores the shared mcp.json.
-    args = toml_agent_args(config)
-    assert args[:1] == ["acp"] and "--agent" in args
-    agent_name = args[args.index("--agent") + 1]
+    # The bot uses transport = "unix" so openab-pty spawns the agent outside openab's PID namespace.
+    transport, socket = toml_agent_transport(config)
+    assert transport == "unix"
+    assert socket.startswith("/run/openab-agent/")
+    agent_name = "openab-bot"
     m = re.search(r"printf '%s\\n' '(\{.*?\})'", script)
     assert m, "broker script must write its kiro agent file"
     agent = json.loads(m.group(1))
@@ -131,25 +133,37 @@ def test_k8s_broker_uses_the_terminal_image():
     assert c["openab"]["image"].startswith("ghcr.io/openabdev/openab-pty:")
 
 
-def test_k8s_shares_workspace_and_nothing_else():
+def test_k8s_shares_workspace_and_acp_socket_only():
     pod = k8s_pod()
+    assert not pod["spec"].get("shareProcessNamespace"), "must not shareProcessNamespace"
     c = k8s_containers(pod)
-    oab, pty = k8s_mounts(c["openab"]), k8s_mounts(c["openab-pty"])
+    oab, pty, ts = k8s_mounts(c["openab"]), k8s_mounts(c["openab-pty"]), k8s_mounts(c["tailscale"])
     assert oab["/workspace"] == pty["/workspace"]
+    assert oab["/run/openab-agent"] == pty["/run/openab-agent"]
+    assert oab["/run/openab-agent"] != oab["/workspace"]
+    assert oab["/run/openab-agent"] not in ts.values()
     shared = set(oab.values()) & set(pty.values())
-    assert shared == {oab["/workspace"]}, f"volumes shared beyond /workspace: {shared}"
+    assert shared == {oab["/workspace"], oab["/run/openab-agent"]}, f"unexpected shared volumes: {shared}"
     assert oab["/tmp"] != pty["/tmp"]
+    pty_env = k8s_env(c["openab-pty"])
+    assert pty_env["PTY_ACP_SOCKET"]["value"] == toml_agent_transport(k8s_env(c["openab"])["OPENAB_CONFIG_TOML"]["value"])[1]
+    argv = json.loads(pty_env["PTY_ACP_ARGV"]["value"])
+    assert "--agent" in argv and argv[argv.index("--agent") + 1] == "openab-bot"
     for name in ("openab", "openab-pty"):
         env = k8s_env(c[name])
         # Image default is HOME=/workspace; an override must not move it.
         assert env.get("HOME", {"value": "/workspace"})["value"] == "/workspace"
+    assert c["openab-pty"]["resources"]["limits"]["memory"] == "2Gi"
+    assert c["openab"]["resources"]["limits"]["memory"] == "512Mi"
 
 
 def test_k8s_each_secret_has_one_home():
     owners = {"TS_AUTHKEY": "tailscale", "PTY_ADMIN_HASH": "openab-pty", "DISCORD_BOT_TOKEN": "openab"}
+    agent_secret_names = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "KIRO_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
     for name, c in k8s_containers(k8s_pod()).items():
         for var, e in k8s_env(c).items():
-            assert not var.startswith("PTY_FORWARD_"), f"{var} on {name}"
+            if name == "openab":
+                assert not var.startswith("PTY_FORWARD_") and var not in agent_secret_names, f"agent secret {var} on openab"
             if "secretKeyRef" in e.get("valueFrom", {}):
                 assert owners.get(var) == name, f"secret {var} must not be on {name}"
 
@@ -194,11 +208,18 @@ def test_ecs_hardening_matches_the_terminal():
         assert c[name]["linuxParameters"]["capabilitiesDrop"] == ["ALL"], name
 
 
-def test_ecs_shares_workspace_and_nothing_else():
+def test_ecs_shares_workspace_and_acp_socket_only():
     c = ecs_containers(ecs_spec())
-    oab, pty = c["openab"]["mountPoints"], c["openab-pty"]["mountPoints"]
+    oab, pty, ts = c["openab"]["mountPoints"], c["openab-pty"]["mountPoints"], c["tailscale"].get("mountPoints", {})
     assert oab["/workspace"] == pty["/workspace"]
-    assert set(oab.values()) & set(pty.values()) == {oab["/workspace"]}
+    assert oab["/run/openab-agent"] == pty["/run/openab-agent"]
+    assert oab["/run/openab-agent"] != oab["/workspace"]
+    assert oab["/run/openab-agent"] not in ts.values()
+    assert set(oab.values()) & set(pty.values()) == {oab["/workspace"], oab["/run/openab-agent"]}
+    assert {"containerName": "openab-pty", "condition": "START"} in c["openab"]["dependsOn"]
+    assert c["openab-pty"]["env"]["PTY_ACP_SOCKET"] == toml_agent_transport(c["openab"]["env"]["OPENAB_CONFIG_TOML"])[1]
+    argv = json.loads(c["openab-pty"]["env"]["PTY_ACP_ARGV"])
+    assert "--agent" in argv and argv[argv.index("--agent") + 1] == "openab-bot"
     # init-perms must chown every volume a uid-1000 container writes to.
     chown = c["init-perms"]["command"][0]
     for vol_path in c["init-perms"]["mountPoints"]:
@@ -208,11 +229,13 @@ def test_ecs_shares_workspace_and_nothing_else():
 
 def test_ecs_each_secret_has_one_home():
     owners = {"TS_AUTHKEY": "tailscale", "PTY_ADMIN_HASH": "openab-pty", "DISCORD_BOT_TOKEN": "openab"}
+    agent_secret_names = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "KIRO_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}
     for name, c in ecs_containers(ecs_spec()).items():
         for var in c.get("secrets", {}):
             assert owners.get(var) == name, f"secret {var} must not be on {name}"
         for var in c.get("env", {}):
-            assert not var.startswith("PTY_FORWARD_"), f"{var} on {name}"
+            if name == "openab":
+                assert not var.startswith("PTY_FORWARD_") and var not in agent_secret_names, f"agent secret {var} on openab"
 
 
 def test_ecs_has_no_task_role():

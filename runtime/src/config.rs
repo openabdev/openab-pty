@@ -99,6 +99,14 @@ pub struct PtyConfig {
     /// How `tools/list` exposes attached computers' tools (`always_prefixed` or
     /// `dynamic_list_changed`, default `always_prefixed`).
     pub tools_list_mode: ToolsListMode,
+    /// Optional Unix domain socket path for the colocated ACP agent broker.
+    /// Empty (the default) disables the ACP socket listener entirely.
+    pub acp_socket: String,
+    /// Command + args executed per ACP socket connection. Runtime-owned;
+    /// clients cannot supply or override it.
+    pub acp_argv: Vec<String>,
+    /// Maximum concurrent ACP agent processes served on `acp_socket` (default 2).
+    pub acp_max_agents: usize,
 }
 
 const PTY_KEYS: &[&str] = &[
@@ -121,6 +129,9 @@ const PTY_KEYS: &[&str] = &[
     "tools_attach_ttl_ceiling",
     "admin_session_ttl",
     "tools_list_mode",
+    "acp_socket",
+    "acp_argv",
+    "acp_max_agents",
 ];
 
 /// Parse and fail-closed validate a delivered PTY projection.
@@ -200,6 +211,9 @@ pub fn validate_projection(input: &str) -> Result<PtyConfig, Error> {
             "kill_domain_tier",
             "tier1",
         )?)?,
+        acp_socket: string_with_default(pty, "acp_socket", "")?.to_string(),
+        acp_argv: string_array_with_default(pty, "acp_argv")?,
+        acp_max_agents: usize_with_default(pty, "acp_max_agents", 2)?,
     };
     validate_lifecycle(&config)?;
     validate_admission(&config)?;
@@ -293,7 +307,7 @@ fn interpolate_env(input: &str) -> Result<String, Error> {
     Ok(output)
 }
 
-fn is_env_name(name: &str) -> bool {
+pub fn is_env_name(name: &str) -> bool {
     let mut chars = name.bytes();
     matches!(chars.next(), Some(b) if b.is_ascii_alphabetic() || b == b'_')
         && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -357,6 +371,26 @@ fn duration_with_default(
     default: &str,
 ) -> Result<Duration, Error> {
     parse_duration(key, string_with_default(table, key, default)?)
+}
+
+fn string_array_with_default(
+    table: &toml::map::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, Error> {
+    match table.get(key) {
+        None => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| Error::Config(format!("[pty].{key} elements must be strings")))
+            })
+            .collect(),
+        Some(_) => Err(Error::Config(format!(
+            "[pty].{key} must be an array of strings"
+        ))),
+    }
 }
 
 fn parse_duration(key: &str, value: &str) -> Result<Duration, Error> {
@@ -481,6 +515,16 @@ fn validate_lifecycle(config: &PtyConfig) -> Result<(), Error> {
 }
 
 fn validate_admission(config: &PtyConfig) -> Result<(), Error> {
+    if config.listen.is_empty() && config.acp_socket.is_empty() {
+        return Err(Error::Config(
+            "listen must not be empty unless acp_socket is configured".into(),
+        ));
+    }
+    if config.listen.is_empty() && !config.tools_listen.is_empty() {
+        return Err(Error::Config(
+            "tools_listen requires listen to be configured".into(),
+        ));
+    }
     if config.max_sessions == 0 {
         return Err(Error::Config("max_sessions must be non-zero".into()));
     }
@@ -488,6 +532,26 @@ fn validate_admission(config: &PtyConfig) -> Result<(), Error> {
         return Err(Error::Config(
             "command must be a non-empty absolute local path".into(),
         ));
+    }
+    if !config.acp_socket.is_empty() {
+        let sock_path = Path::new(&config.acp_socket);
+        if !sock_path.is_absolute() {
+            return Err(Error::Config(
+                "acp_socket must be a non-empty absolute path".into(),
+            ));
+        }
+        #[cfg(unix)]
+        crate::acp::validate_socket_path_len(sock_path)?;
+        if config.acp_argv.is_empty() || config.acp_argv[0].is_empty() {
+            return Err(Error::Config(
+                "acp_argv must be a non-empty array when acp_socket is set".into(),
+            ));
+        }
+        if config.acp_max_agents == 0 {
+            return Err(Error::Config(
+                "acp_max_agents must be non-zero when acp_socket is set".into(),
+            ));
+        }
     }
     Ok(())
 }
@@ -867,5 +931,64 @@ admin_credential_hash = "{HASH}"
 
         let old = now - Duration::from_secs(120 * 86_400);
         assert_eq!(stale_config_age_days(old, now), Some(120));
+    }
+
+    #[test]
+    fn acp_socket_defaults_to_disabled() {
+        let config = validate_projection(&valid()).unwrap();
+        assert!(config.acp_socket.is_empty());
+        assert!(config.acp_argv.is_empty());
+        assert_eq!(config.acp_max_agents, 2);
+    }
+
+    #[test]
+    fn acp_socket_validates_path_argv_and_max_agents() {
+        let ok = format!(
+            "{}acp_socket = \"/run/openab-agent/agent.sock\"\nacp_argv = [\"kiro-cli\", \"acp\"]\nacp_max_agents = 3\n",
+            valid()
+        );
+        let config = validate_projection(&ok).unwrap();
+        assert_eq!(config.acp_socket, "/run/openab-agent/agent.sock");
+        assert_eq!(config.acp_argv, vec!["kiro-cli", "acp"]);
+        assert_eq!(config.acp_max_agents, 3);
+
+        let rel = format!(
+            "{}acp_socket = \"relative.sock\"\nacp_argv = [\"kiro-cli\"]\n",
+            valid()
+        );
+        assert!(validate_projection(&rel).is_err());
+
+        let no_argv = format!("{}acp_socket = \"/run/openab-agent/agent.sock\"\n", valid());
+        assert!(validate_projection(&no_argv).is_err());
+
+        let zero_max = format!(
+            "{}acp_socket = \"/run/openab-agent/agent.sock\"\nacp_argv = [\"kiro-cli\"]\nacp_max_agents = 0\n",
+            valid()
+        );
+        assert!(validate_projection(&zero_max).is_err());
+    }
+
+    #[test]
+    fn empty_listen_allowed_only_with_acp_socket() {
+        let without_acp = format!(
+            r#"[pty]
+enabled = true
+listen = ""
+command = "/bin/bash"
+max_sessions = 4
+absolute_session_ttl = "12h"
+scrollback_kib = 1024
+scrollback_replay = false
+admin_credential_hash = "{HASH}"
+"#
+        );
+        assert!(validate_projection(&without_acp).is_err());
+
+        let with_acp = format!(
+            "{without_acp}acp_socket = \"/run/openab-agent/agent.sock\"\nacp_argv = [\"kiro-cli\", \"acp\"]\n"
+        );
+        let cfg = validate_projection(&with_acp).unwrap();
+        assert!(cfg.listen.is_empty());
+        assert_eq!(cfg.acp_socket, "/run/openab-agent/agent.sock");
     }
 }

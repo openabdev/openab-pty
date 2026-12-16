@@ -512,6 +512,9 @@ pub struct AppState {
     /// even when `tools_listen` is unset, so the admin plane can answer
     /// consistently; without a listener nothing can call through it.
     pub tools: Arc<ToolsHub>,
+    /// Optional ACP Unix socket broker (#83), exposed for connection-count visibility.
+    #[cfg(unix)]
+    pub acp: Option<Arc<crate::acp::AcpBroker>>,
     pub abuse: AbuseMetrics,
     pub upgrades: UpgradeFailureLimiter,
     /// Set once shutdown begins: new attaches and creates are refused so the
@@ -541,6 +544,8 @@ impl AppState {
             audit,
             config,
             tools,
+            #[cfg(unix)]
+            acp: None,
             abuse: AbuseMetrics::default(),
             upgrades: UpgradeFailureLimiter::default(),
             draining: AtomicBool::new(false),
@@ -1264,6 +1269,25 @@ fn admin_failure_response(failure: AdminAuthFailure) -> Response {
     }
 }
 
+#[cfg(unix)]
+fn acp_summary(state: &AppState) -> serde_json::Value {
+    state
+        .acp
+        .as_ref()
+        .map(|b| {
+            json!({
+                "active_agents": b.active_agents(),
+                "max_agents": b.max_agents(),
+            })
+        })
+        .unwrap_or(serde_json::Value::Null)
+}
+
+#[cfg(not(unix))]
+fn acp_summary(_state: &AppState) -> serde_json::Value {
+    serde_json::Value::Null
+}
+
 async fn admin_list(
     State(state): State<Arc<AppState>>,
     ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
@@ -1280,6 +1304,7 @@ async fn admin_list(
         "kill_domain": state.manager.kill_domain().status(),
         "draining": state.is_draining(),
         "tools": state.tools.summary(),
+        "acp": acp_summary(&state),
         "metrics": {
             "sessions_created": metrics.sessions_created.load(Ordering::Relaxed),
             "admission_rejected": metrics.admission_rejected.load(Ordering::Relaxed),

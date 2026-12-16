@@ -25,11 +25,12 @@ metadata:
 # broker itself with a backoff loop; switch to a container `restartPolicy` once
 # ecsctl supports it (oablab/ecsctl#60).
 #
-# Both openab and openab-pty mount `workspace` -- and nothing else in common;
-# each has its own /tmp. /workspace is the trust boundary to understand before
-# deploying this: a terminal session can read and write anything the agent can,
-# including config the agent's kiro-cli will execute, and vice versa. One trust
-# zone, by design. See docs/colocated-openab.md.
+# Both openab and openab-pty mount `workspace` and the dedicated `acp-socket`
+# volume (`/run/openab-agent`) -- and nothing else in common; each has its own
+# /tmp. /workspace is the trust boundary to understand before deploying this: a
+# terminal session can read and write anything the agent can, including config
+# the agent's kiro-cli will execute, and vice versa. One trust zone, by design.
+# See docs/colocated-openab.md.
 #
 # Replace: subnets, securityGroups, role ARN, secret ARNs, the Discord channel,
 # and the tailscale hostname.
@@ -60,6 +61,7 @@ spec:
     - name: workspace
     - name: pty-tmp
     - name: oab-tmp
+    - name: acp-socket
 
   containers:
     - name: init-perms
@@ -68,11 +70,12 @@ spec:
       user: "0"
       entryPoint: ["/bin/sh", "-c"]
       command:
-        - "chown 1000:1000 /workspace /pty-tmp /oab-tmp && chmod 700 /workspace /pty-tmp /oab-tmp && echo 'volumes chowned to uid 1000'"
+        - "chown 1000:1000 /workspace /pty-tmp /oab-tmp /acp-socket && chmod 700 /workspace /pty-tmp /oab-tmp /acp-socket && echo 'volumes chowned to uid 1000'"
       mountPoints:
         /workspace: workspace
         /pty-tmp: pty-tmp
         /oab-tmp: oab-tmp
+        /acp-socket: acp-socket
       logGroup: /ecs/kiro-with-pty
 
     - name: tailscale
@@ -103,6 +106,8 @@ spec:
       dependsOn:
         - containerName: init-perms
           condition: SUCCESS
+        - containerName: openab-pty
+          condition: START
       entryPoint: ["/usr/bin/tini", "-g", "--", "/bin/sh", "-c"]
       command:
         - |
@@ -138,8 +143,8 @@ spec:
           allowed_channels = ["REPLACE_WITH_CHANNEL_ID"]
 
           [agent]
-          command = "kiro-cli"
-          args = ["acp", "--trust-all-tools", "--agent", "openab-bot"]
+          transport = "unix"
+          socket = "/run/openab-agent/agent.sock"
           working_dir = "/workspace"
 
           [pool]
@@ -152,6 +157,7 @@ spec:
       mountPoints:
         /workspace: workspace
         /tmp: oab-tmp
+        /run/openab-agent: acp-socket
       logGroup: /ecs/kiro-with-pty
 
     # The terminal: read-only root filesystem, no capabilities.
@@ -174,9 +180,13 @@ spec:
         PTY_IDLE_TTL: 365d
         PTY_TOOLS_ATTACH_TTL: 365d
         PTY_TOOLS_ATTACH_TTL_CEILING: 365d
+        PTY_ACP_SOCKET: /run/openab-agent/agent.sock
+        PTY_ACP_ARGV: '["kiro-cli","acp","--trust-all-tools","--agent","openab-bot"]'
+        PTY_ACP_MAX_AGENTS: "2"
       secrets:
         PTY_ADMIN_HASH: "arn:aws:secretsmanager:us-east-1:123456789012:secret:openab-pty/fargate-AbCdEf:PTY_ADMIN_HASH::"
       mountPoints:
         /workspace: workspace
         /tmp: pty-tmp
+        /run/openab-agent: acp-socket
       logGroup: /ecs/kiro-with-pty

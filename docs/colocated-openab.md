@@ -29,22 +29,25 @@ flowchart LR
     ts["tailscale sidecar<br/>userspace · forwards inbound<br/>to every 127.0.0.1 port"]
 
     subgraph ptyc["openab-pty container"]
-      pty["openab-pty runtime<br/>127.0.0.1:8090 PTY<br/>127.0.0.1:8091 tools"]
+      pty["openab-pty runtime<br/>127.0.0.1:8090 PTY<br/>127.0.0.1:8091 tools<br/>PTY_ACP_SOCKET"]
       shell["session shell<br/>bash + kiro-cli"]
+      acp["kiro-cli acp --agent openab-bot<br/>includeMcpJson: false"]
       ptmp[("/tmp (own)")]
     end
 
     subgraph oabc["openab container — same image, entrypoint override"]
-      oab["openab run -c /tmp/openab.toml<br/>no listener"]
-      acp["kiro-cli acp --agent openab-bot<br/>includeMcpJson: false"]
+      oab["openab run -c /tmp/openab.toml<br/>transport = unix · no listener"]
       otmp[("/tmp (own)<br/>openab.toml · openab.sock<br/>OPENAB_AGENT_SOCKET")]
     end
 
+    sock[("/run/openab-agent (shared)<br/>agent.sock 0600")]
     ws[("/workspace = HOME — shared<br/>kiro login · repos · ~/.kiro<br/>~/.openab state")]
 
     ts -->|loopback| pty
     pty --> shell
-    oab --> acp
+    pty --> acp
+    oab -->|SO_PEERCRED| sock
+    sock --> pty
     shell <--> ws
     acp <--> ws
     pty -. "startup hook writes agent openab-terminal<br/>(mcpServers.computer), sets it default" .-> ws
@@ -61,12 +64,21 @@ flowchart LR
   secrets -.-> ts
 ```
 
-What the two containers share is `/workspace` and the network namespace, and
-nothing else: each has its own `/tmp`, its own secret, and its own process
-tree. On ECS there is also an `init-perms` container that chowns the volumes
-and exits, because Fargate has no `fsGroup`. Read the
-[trust model](#trust-model) before deploying. The shared tree is the point of
-the shape, and it is also its attack surface.
+What the two containers share is `/workspace`, the dedicated ACP socket volume
+(`/run/openab-agent`), and the network namespace, and nothing else: each has its
+own `/tmp`, its own secret, and its own process tree. On ECS there is also an
+`init-perms` container that chowns the volumes and exits, because Fargate has no
+`fsGroup`. Read the [trust model](#trust-model) before deploying. The shared
+tree is the point of the shape, and it is also its attack surface.
+
+Because `openab` and `openab-pty` run as the same uid (`1000`), a peer
+connecting to the ACP socket is authenticated by uid (`SO_PEERCRED` /
+`getpeereid`); preamble `env` is validated against `is_env_name` and scrubbed
+so it cannot override allowlisted, `LD_*`/`DYLD_*`/`PTY_*`,
+interpreter-injection (`NODE_OPTIONS`, `PYTHONPATH`, etc.), or `PTY_FORWARD_*`
+target variables. During runtime shutdown, any connection still mid-preamble
+observes the shutdown signal immediately (bounded by `PREAMBLE_TIMEOUT` = 5s
+at most).
 
 ## What was measured
 
@@ -126,8 +138,8 @@ bot_token = "${DISCORD_BOT_TOKEN}"
 allowed_channels = ["<channel id>"]
 
 [agent]
-command = "kiro-cli"
-args = ["acp", "--trust-all-tools", "--agent", "openab-bot"]
+transport = "unix"
+socket = "/run/openab-agent/pty/agent.sock"   # /run/openab-agent/agent.sock on ECS
 working_dir = "/workspace"
 ```
 
@@ -258,12 +270,22 @@ later fix will remove.
 
 ### `/workspace` is one trust zone, in both directions
 
-- **Shell to bot.** A session shell can write `~/.kiro` (agents, MCP config,
-  steering, hooks) and anything else the bot's kiro-cli loads, so the next bot
-  session executes it inside the `openab` container. That container is the
-  exposed one. openab is dumpable and has the same uid as everything else, so
-  code running there can read `/proc/<openab pid>/environ`, which holds the
-  Discord token and, on ECS, any task-role credentials URI.
+- **ACP Unix socket (`PTY_ACP_SOCKET`).** With `transport = "unix"` (#83),
+  `openab` never spawns the agent CLI in its own container. Instead,
+  `openab-pty` listens on a `0600` Unix socket in a `0700` directory, verifies
+  every connection with `SO_PEERCRED` (same uid), and starts the configured
+  `PTY_ACP_ARGV` per connection in its own process group. An agent shell has
+  no `openab` process in `/proc` and cannot read `DISCORD_BOT_TOKEN` or
+  `PTY_ADMIN_HASH` (`openab-pty` is non-dumpable). Terminal sessions in the
+  same container can connect to the socket too, which gives them an agent with
+  the same environment they can already run by hand. Agent-only containers
+  (setting `PTY_LISTEN=""` with `PTY_ACP_SOCKET` set) are also supported.
+- **Shell to bot (still one trust zone).** A session shell can still write
+  `~/.kiro` (agents, MCP config, steering, hooks) and anything else the bot's
+  `kiro-cli` loads, because `/workspace` is shared in both directions.
+  The child-process manifests (`deploy/k8s/pod-with-openab-child.yaml` and
+  `deploy/ecs/kiro-with-pty-child.yaml`) remain available until
+  `openabdev/openab#1586` ships in a released image.
 - **Bot to shell.** A Discord prompt injection can make the agent write files a
   session later runs: shell rc files, git hooks, `.env`.
 - **What does not leak directly:** the openab-pty runtime sets itself
@@ -317,19 +339,22 @@ merge rather than a collision.
 
 ## Sizing
 
-Connect's PTY-only ECS default is 1024 CPU / 2048 MB. The broker adds itself
-plus one `kiro-cli acp` process tree per pooled session, up to
-`[pool].max_sessions`:
+Connect's PTY-only ECS default is 1024 CPU / 2048 MB. With the Unix-socket ACP
+broker, `openab-pty` spawns both the terminal sessions (`PTY_MAX_SESSIONS`) and
+the bot's `kiro-cli acp` sessions (`PTY_ACP_MAX_AGENTS`), while `openab` runs only
+the lightweight Rust bot process:
 
 ```
-memory ≈ terminal baseline + broker + max_sessions × (one kiro-cli acp session)
+memory(openab-pty) ≈ terminal baseline + PTY_MAX_SESSIONS × (terminal session) + PTY_ACP_MAX_AGENTS × (one kiro-cli acp session)
 ```
 
-`kiro-with-pty.yaml` uses **2048 CPU / 4096 MB** with `max_sessions = 2`, and
-that is the floor to raise a client's default to when the bot is enabled. On
-k8s, `pod-with-openab.yaml` gives the `openab` container a 2 GiB limit for the
-same two sessions. The per-session figure has not been measured. Raise
-`max_sessions` together with the limit, never alone.
+`kiro-with-pty.yaml` uses **2048 CPU / 4096 MB** at the task level with
+`PTY_ACP_MAX_AGENTS = 2`, and that is the floor to raise a client's default to
+when the bot is enabled. On k8s, `pod-with-openab.yaml` gives `openab-pty` a
+`2 GiB` limit (`512 MiB` request) for `PTY_ACP_MAX_AGENTS = 2` alongside terminal
+sessions, and gives `openab` a `512 MiB` limit (`128 MiB` request). The
+per-session figure has not been measured. Raise `PTY_ACP_MAX_AGENTS` (and
+`[pool].max_sessions`) together with `openab-pty`'s memory limit, never alone.
 
 ## Variant B: two pods
 
@@ -393,8 +418,8 @@ shared.
 - **Merging the two processes, or attaching the PTY to an ACP process.** Per
   the ADR, the runtimes share files, never processes.
 - **Live-PTY delivery of control-plane delegations** (phase 2).
-- **Runtime changes.** Nothing here required one; a client offering this shape
-  needs only the manifests.
+- **Live k8s / ECS Fargate socket round-trip measurement.** Tracked on `#83`
+  together with `openabdev/openab#1586`.
 
 Credit: the structure of this page, the variant-B sketch and the first version
 of the tests come from openabdev/openab-pty#63 by @Reese-max.
