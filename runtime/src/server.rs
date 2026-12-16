@@ -530,7 +530,7 @@ pub struct AppState {
     pub acp: Option<Arc<crate::acp::AcpBroker>>,
     pub automation_tokens: AutomationTokenStore,
     pub automation_verifier: AutomationVerifier,
-    pub floor_idempotency: Arc<parking_lot::Mutex<FloorIdempotencyCache>>,
+    pub floor_idempotency: Arc<FloorIdempotencyCache>,
     pub abuse: AbuseMetrics,
     pub upgrades: UpgradeFailureLimiter,
     /// Set once shutdown begins: new attaches and creates are refused so the
@@ -555,7 +555,7 @@ impl AppState {
         let automation_tokens =
             AutomationTokenStore::new(config.automation_token_ttl, audit.clone());
         let automation_verifier = automation_tokens.verifier();
-        let floor_idempotency = Arc::new(parking_lot::Mutex::new(FloorIdempotencyCache::default()));
+        let floor_idempotency = Arc::new(FloorIdempotencyCache::default());
         Arc::new(Self {
             manager,
             verifier,
@@ -770,7 +770,8 @@ fn attach_failure_close_code(error: &Error) -> u16 {
         | Error::Other(_)
         | Error::InvalidSessionName(_)
         | Error::InvalidComputerId(_)
-        | Error::AlreadyExists(_) => close_code::INTERNAL_ERROR,
+        | Error::AlreadyExists(_)
+        | Error::AuditUnavailable(_) => close_code::INTERNAL_ERROR,
     }
 }
 
@@ -1096,7 +1097,9 @@ fn error_response(error: &Error) -> Response {
         Error::NotFound(_) => (StatusCode::NOT_FOUND, error.to_string()),
         Error::AlreadyExists(_) => (StatusCode::CONFLICT, error.to_string()),
         Error::SessionDead(_) => (StatusCode::CONFLICT, error.to_string()),
-        Error::CapacityExceeded { .. } => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
+        Error::CapacityExceeded { .. } | Error::AuditUnavailable(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+        }
         Error::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
         Error::Config(_) | Error::Io(_) | Error::Other(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1460,7 +1463,7 @@ async fn admin_kill(
         Ok(name) => name,
         Err(error) => return error_response(&error),
     };
-    state.automation_tokens.revoke(&name);
+    let _ = state.automation_tokens.revoke(&name);
     match state.manager.kill(&name).await {
         Ok(report) => {
             state.tools.forget_session(&name);
@@ -2254,11 +2257,7 @@ async fn admin_automation_mint(
         Ok(minted) => minted,
         Err(error) => return error_response(&error),
     };
-    let expires_in_secs = minted
-        .grant
-        .expires_at
-        .saturating_duration_since(Instant::now())
-        .as_secs();
+    let expires_in_secs = state.config.automation_token_ttl.as_secs();
     let token_str = std::str::from_utf8(minted.plaintext.as_bytes()).unwrap_or_default();
     (
         StatusCode::OK,
@@ -2285,7 +2284,9 @@ async fn admin_automation_revoke(
         Ok(name) => name,
         Err(error) => return error_response(&error),
     };
-    state.automation_tokens.revoke(&name);
+    if let Err(error) = state.automation_tokens.revoke(&name) {
+        return error_response(&error);
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -2373,18 +2374,28 @@ async fn automation_floor_request(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
     }
     let view = sess.floor_view();
-    let decision = evaluate_floor(
-        &view,
-        &req,
-        &grant.fingerprint,
-        FloorEvalTiming {
-            human_presence_window: state.config.human_presence_window,
-            grant_ttl: state.config.floor_grant_ttl,
-            now: Instant::now(),
-        },
-        &state.audit,
-        &state.floor_idempotency,
-    );
+    let timing = FloorEvalTiming {
+        human_presence_window: state.config.human_presence_window,
+        grant_ttl: state.config.floor_grant_ttl,
+        now: Instant::now(),
+    };
+    let fingerprint = grant.fingerprint;
+    let audit = state.audit.clone();
+    let cache = Arc::clone(&state.floor_idempotency);
+    let decision = match tokio::task::spawn_blocking(move || {
+        evaluate_floor(&view, &req, &fingerprint, timing, &audit, &cache)
+    })
+    .await
+    {
+        Ok(decision) => decision,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("floor evaluation failed: {err}") })),
+            )
+                .into_response()
+        }
+    };
     (StatusCode::OK, Json(decision)).into_response()
 }
 

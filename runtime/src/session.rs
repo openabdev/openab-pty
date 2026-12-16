@@ -753,28 +753,11 @@ struct SessionState {
     takeovers: TakeoverLimiter,
 }
 
-/// Read-only floor/sensing telemetry tracked per session.
-#[derive(Debug)]
+/// Read-only floor/draft telemetry tracked per session.
+#[derive(Debug, Default)]
 struct FloorTelemetry {
-    osc_parser: Osc7501Parser,
-    agent_state: AgentState,
-    agent_state_at: Option<std::time::Instant>,
-    last_human_input: Option<std::time::Instant>,
     draft: DraftTracker,
     last_observed_fg_pgid: Option<i32>,
-}
-
-impl Default for FloorTelemetry {
-    fn default() -> Self {
-        Self {
-            osc_parser: Osc7501Parser::new(),
-            agent_state: AgentState::Unknown,
-            agent_state_at: None,
-            last_human_input: None,
-            draft: DraftTracker::new(),
-            last_observed_fg_pgid: None,
-        }
-    }
 }
 
 /// Read-only state & human-presence snapshot exposed to the automation plane.
@@ -783,8 +766,10 @@ pub struct SessionStateSnapshot {
     pub session: String,
     pub generation: u64,
     pub alive: bool,
-    #[serde(flatten)]
-    pub agent_state: AgentState,
+    pub attached: bool,
+    pub state: AgentState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockedKind>,
     pub agent_state_age_secs: Option<u64>,
     pub human_present: bool,
     pub last_human_input_age_secs: Option<u64>,
@@ -954,6 +939,7 @@ impl Session {
             self.io.owner_conn.store(0, Ordering::Release);
             (true, self.io.subscriber.lock().take())
         };
+        self.telemetry.lock().draft.clear();
         if let Some(outbound) = outbound {
             // Connection-evict, not session-teardown: the process survives a
             // half-open socket.
@@ -978,6 +964,7 @@ impl Session {
             self.io.owner_conn.store(0, Ordering::Release);
             self.io.subscriber.lock().take()
         };
+        self.telemetry.lock().draft.clear();
         drop(outbound);
     }
 
@@ -986,36 +973,31 @@ impl Session {
     }
 
     fn observe_human_input(&self, bytes: &[u8]) {
-        let mut t = self.telemetry.lock();
-        t.last_human_input = Some(std::time::Instant::now());
-        t.draft.on_human_bytes(bytes);
-    }
-
-    fn observe_output(&self, bytes: &[u8]) {
-        let mut t = self.telemetry.lock();
-        let updates = t.osc_parser.feed(bytes);
-        if let Some(last) = updates.into_iter().last() {
-            t.agent_state = last;
-            t.agent_state_at = Some(std::time::Instant::now());
-        }
+        self.telemetry.lock().draft.on_human_bytes(bytes);
     }
 
     /// Read-only state and human-presence snapshot. Never touches PTY writer or input queue.
     pub fn state_snapshot(&self, human_presence_window: Duration) -> SessionStateSnapshot {
-        let view = self.floor_view();
         let now = std::time::Instant::now();
+        let agent = self.agent_state_at(now);
+        let view = self.floor_view();
         let last_human_input_age_secs = view
             .last_human_input
             .map(|ts| now.saturating_duration_since(ts).as_secs());
-        let human_present = view
-            .last_human_input
-            .map(|ts| now.saturating_duration_since(ts) < human_presence_window)
-            .unwrap_or(false);
+        let human_present = view.attached
+            && HumanPresenceSnapshot::from_last_input(
+                view.last_human_input,
+                human_presence_window,
+                now,
+            )
+            .present;
         SessionStateSnapshot {
             session: view.session.as_str().to_owned(),
             generation: view.generation.0,
             alive: view.alive,
-            agent_state: view.agent_state,
+            attached: view.attached,
+            state: agent.state,
+            kind: agent.kind,
             agent_state_age_secs: view.agent_state_age_secs,
             human_present,
             last_human_input_age_secs,
@@ -1026,7 +1008,10 @@ impl Session {
 
     /// Read-only view for dry-run floor evaluation. Contains no PTY writer or input queue.
     pub fn floor_view(&self) -> FloorSessionView {
-        let generation = self.state.lock().generation;
+        let (generation, attached) = {
+            let state = self.state.lock();
+            (state.generation, state.owner_conn != ConnGeneration(0))
+        };
         let alive = self.io.alive.load(Ordering::Acquire);
         let fg = self.control.foreground_pgid().ok().flatten();
         let foreground_is_agent = matches!(
@@ -1034,17 +1019,18 @@ impl Session {
             (Some(leader), Some(fg_pgid)) if leader == fg_pgid
         );
         let now = std::time::Instant::now();
+        let agent = self.agent_state_at(now);
+        let last_human_input = *self.io.last_human_input.lock();
         let mut t = self.telemetry.lock();
         t.last_observed_fg_pgid = fg;
         FloorSessionView {
             session: self.name.clone(),
             generation,
             alive,
-            agent_state: t.agent_state.clone(),
-            agent_state_age_secs: t
-                .agent_state_at
-                .map(|ts| now.saturating_duration_since(ts).as_secs()),
-            last_human_input: t.last_human_input,
+            attached,
+            agent_state: agent.state,
+            agent_state_age_secs: agent.state_age_ms.map(|ms| ms / 1000),
+            last_human_input,
             draft_pending: t.draft.is_draft_pending(),
             foreground_is_agent,
         }
@@ -1783,6 +1769,7 @@ impl SessionManager {
 
         // I/O only after the locks are gone, fenced by `conn`.
         if let Some(previous) = evicted {
+            session.telemetry.lock().draft.clear();
             // The replaced connection's write path is already dead — the fence
             // moved before we touched its socket — and closing it can never
             // affect its successor, which owns a different Outbound.
@@ -2229,7 +2216,6 @@ impl SessionManager {
         session.io.osc7501.lock().process(&forwarded);
         // Buffer lock only. The state lock is never on the output path, so a
         // busy session cannot slow an attach, a renew, or a teardown.
-        session.observe_output(&forwarded);
         session.io.buffer.lock().write(&forwarded);
         session.io.touch(self.epoch);
         let subscriber = session.io.subscriber.lock().clone();

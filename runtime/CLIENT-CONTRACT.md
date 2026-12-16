@@ -772,13 +772,13 @@ The CLI side is zero steps: on a variant the image's startup hook knows (today
 `kiro-cli`) the `computer` server is already configured and trusted; on any
 other, the URL is already in its environment.
 
-## 10. Shared session and floor control — Shepherd as an outer layer (optional, proposed)
+## 10. Shared session and floor control — Shepherd as an outer layer (optional)
 
-Except for the implemented read-only owner-only sensing surface in §10.1, this
-section is **not** part of the runtime's captured wire contract. The shapes in
-§§1–9 (and §10.1) describe the running runtime; the floor-control arbitration
-and Shepherd automation credential below remain a design proposal, recorded here
-because they change what a client may assume once implemented. It has
+§§10.1–10.2 describe the implemented read-only sensing, per-session automation
+credential, and dry-run floor arbitration surfaces of the running runtime. Live
+PTY injection (`approval_required`, `floor_busy`, and atomic paste+submit) is
+not yet implemented and remains a design proposal, recorded here because it
+changes what a client may assume once enabled. It has
 two halves: proposed runtime behaviour — session-state reporting and
 input-floor arbitration — and the way a client and
 [openab-shepherd](https://github.com/openabdev/openab-shepherd) combine over
@@ -920,27 +920,92 @@ no Shepherd automation credential, and no PTY write path):
   reports, those bytes are forwarded and refresh presence. The presence window
   is configured via `[pty].human_presence_window` (default `300s`).
 
-### 10.1 Dry-run floor endpoint and write-ahead audit
+### 10.2 Dry-run floor endpoint, automation credential, and write-ahead audit
 
-**Endpoints and credential.** The admin plane mints and revokes a per-session
-automation credential (`POST /admin/sessions/{session}/automation-token`,
-`DELETE /admin/sessions/{session}/automation-token`) bound to `(session,
-generation)`. That credential is accepted only for `GET /sessions/{session}/state`
-and `POST /sessions/{session}/floor`, and confers no admin or attach rights.
+**Admin credential endpoints (`POST` / `DELETE /admin/sessions/{session}/automation-token`).**
+Both endpoints require the owner's admin credential (`admin_gate`, checked
+first-line).
 
-**Floor request and decision.** `POST /sessions/{session}/floor` accepts
-`{ "request_id": "<id>", "text_sha256": "<64 lowercase hex>", "text_len": <u64> }`
-(never the plaintext message). In dry-run mode the endpoint never writes to
-the PTY and returns either:
+- `POST /admin/sessions/{session}/automation-token`:
+  - Mints a 256-bit CSPRNG token (`oab_aut_<64 hex>`), stores only its SHA-256
+    hash bound to `(session, generation)`, writes `automation_token_minted` to
+    the audit log **before** storing or returning the token, and returns `200`:
+    ```json
+    {
+      "token": "oab_aut_...",
+      "session": "work",
+      "generation": 1,
+      "expires_in_secs": 900
+    }
+    ```
+  - `expires_in_secs` reports `[pty].automation_token_ttl` (default `900s`,
+    minimum `1s`; decoupled from `attach_token_ttl`). Re-minting replaces and
+    invalidates the previous token; `renew`/`restart` (generation bump) and
+    runtime restart invalidate in-memory tokens.
+  - Errors: `401` on invalid/missing admin credential (`429` under backoff),
+    `400` on invalid session name, `404` on unknown session, `409` on dead
+    session, `503` if the audit write fails (token is not stored and plaintext
+    is not returned).
+- `DELETE /admin/sessions/{session}/automation-token`:
+  - Writes `automation_token_revoked` to the audit log **before** removing an
+    active token, and returns `204 No Content` (also `204` if no token is
+    active). Session `kill` also revokes any active automation token.
+  - Errors: `401` on invalid/missing admin credential (`429` under backoff),
+    `400` on invalid session name, `503` if the audit write fails (token
+    remains active until revocation succeeds).
+
+**Automation state endpoint (`GET /sessions/{session}/state`).**
+Requires the per-session automation bearer token (checked before any other work;
+`401` on missing, invalid, wrong-session, wrong-generation, or expired token).
+Returns `200` with flattened JSON:
+
+```json
+{
+  "session": "work",
+  "generation": 1,
+  "alive": true,
+  "attached": false,
+  "state": "idle",
+  "kind": "permission",
+  "agent_state_age_secs": 12,
+  "human_present": false,
+  "last_human_input_age_secs": null,
+  "draft_pending": false,
+  "foreground_is_agent": true
+}
+```
+
+`kind` is omitted when absent; `agent_state_age_secs` and
+`last_human_input_age_secs` are `null` before any report or human input.
+
+**Dry-run floor request and decision (`POST /sessions/{session}/floor`).**
+Requires the per-session automation bearer token (checked **before** JSON
+parsing; `401` on auth failure) and enforces a 4 KiB body limit (`413` if
+exceeded). The request body is a closed JSON object (`deny_unknown_fields`):
+
+```json
+{
+  "request_id": "<1..128 bytes of [A-Za-z0-9_.:-]>",
+  "text_sha256": "<64 lowercase hex>",
+  "text_len": 42
+}
+```
+
+Any unknown field (such as plaintext `"text"`), malformed JSON, or invalid
+`request_id`/`text_sha256` returns `400 Bad Request`. In dry-run mode the
+endpoint never writes to the PTY and returns `200` with either:
 
 - `granted`: `{ "decision": "granted", "dry_run": true, "request_id", "session", "generation", "expires_in_secs" }`
-  (default grant expiry `30s`, configurable via `[pty].floor_grant_ttl`).
+  (`expires_in_secs` reports the configured `[pty].floor_grant_ttl` in seconds,
+  default `30s`, minimum `1s`, including on cached idempotent replays).
 - `refused`: `{ "decision": "refused", "dry_run": true, "request_id", "session", "generation", "reason" }`.
 
-**Idempotency (`request_id`).** A repeated `request_id` for the same
-`(session, generation, credential_fingerprint)` returns the earlier decision
-without re-evaluating or writing a second pair of audit records. The in-memory
-idempotency cache is bounded (256 entries, FIFO eviction).
+**Idempotency (`request_id`).** Keyed atomically by
+`(session, generation, credential_fingerprint, request_id, text_sha256, text_len)`
+with in-flight deduplication so concurrent identical requests evaluate and audit
+at most once and return identical responses. The bounded in-memory cache (256
+entries, FIFO eviction) deliberately **does not cache `audit_unavailable`** so
+callers can retry once the audit sink recovers.
 
 **Reason codes and precedence.** The closed set of refusal reason codes is:
 `audit_unavailable`, `unknown_state`, `blocked`, `not_idle`, `human_present`,
@@ -948,23 +1013,29 @@ idempotency cache is bounded (256 entries, FIFO eviction).
 `floor_busy` (reserved). When multiple checks fail, the response `reason`
 reports the first failing check in that precedence order, and the audit record
 lists all failing checks. Until `done` semantics are settled in §10, only a
-reported `idle` state (via OSC 7501) passes `not_idle`.
+reported `idle` state (via shared OSC 7501 sensing in §10.1) passes `not_idle`.
+Dead sessions (`alive == false`) are explicitly refused with
+`foreground_not_agent` and are never granted.
 
-**Human presence and draft rule.** The human-presence window defaults to `300s`
-(configurable via `[pty].human_presence_window`) and is refreshed only by
-operator keystrokes (never by WebSocket pings/pongs or stripped capability
-replies). Any human keystroke byte sets `draft_pending`; only an unmodified CR
-(`\r`) or unmodified `CSI 13 u` (`\x1b[13u`) outside bracketed paste clears it
-(unless bytes follow the last Enter in the same chunk). LF (`\n`), modified
-Enter (such as Shift+Enter), cursor keys, timers, and turn advances never clear
-the draft.
+**Human presence and draft rule.** `human_present` is `true` iff an attach
+client is connected (`attached == true`) and `last_human_input` is within
+`[pty].human_presence_window` (`age <= window`, default `300s`). Any human
+keystroke byte sets `draft_pending`; only an unmodified CR (`\r`) or unmodified
+`CSI 13 u` (`\x1b[13u`) outside bracketed paste clears it (unless bytes follow
+the last Enter in the same chunk). `DraftTracker` resets `in_bracketed_paste`
+and partial escape state on client disconnect/takeover and re-aligns on stray
+`ESC` bytes. LF (`\n`), modified Enter (such as Shift+Enter), cursor keys,
+timers, and turn advances never clear the draft.
 
 **Foreground check.** The PTY master's foreground process group (`tcgetpgrp`)
-must match the process group of the session's spawned leader; any mismatch or
-read failure refuses with `foreground_not_agent`.
+must match the process group of the session's spawned leader (and `alive` must
+be `true`); any mismatch, dead session, or read failure refuses with
+`foreground_not_agent`.
 
-**Write-ahead audit.** Every floor evaluation writes `floor_requested` before
-evaluating checks and `floor_granted` or `floor_refused` before returning the
-decision. If either audit write fails, the response is `audit_unavailable`.
-Existing lifecycle events remain best-effort so an audit failure never refuses
-or delays operator attach or typing.
+**Write-ahead audit.** Production wires a fallible JSON-lines `stderr` sink
+(`AuditLogger::production_stderr`) independent of `RUST_LOG` filtering. Every
+floor evaluation writes `floor_requested` before evaluating checks and
+`floor_granted` or `floor_refused` before returning the decision. If either
+audit write fails, the response is `audit_unavailable` (uncached). Existing
+lifecycle events remain best-effort so an audit failure never refuses or delays
+operator attach or typing.

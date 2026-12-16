@@ -1,13 +1,16 @@
-//! Dry-run floor arbitration, OSC 7501 state sensing, draft tracking, and
-//! per-session automation credentials.
+//! Dry-run floor arbitration, draft tracking, and per-session automation
+//! credentials.
 //!
 //! Structural dry-run guarantee: [`evaluate_floor`] takes a read-only
 //! [`FloorSessionView`] and an [`AuditLogger`]. It has no handle to the PTY
 //! writer or input queue, so it cannot write a byte to the PTY under any
 //! circumstance.
+//!
+//! OSC 7501 agent-state sensing is shared with [`crate::osc7501`].
 
 use crate::audit::{hash_fingerprint, AuditEvent, AuditKind, AuditLogger};
 use crate::containment::SecretBytes;
+use crate::osc7501::{AgentState, HumanPresenceSnapshot};
 use crate::{Error, Generation, SessionName};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -18,10 +21,14 @@ use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 /// Default human-presence window (5 minutes). Configurable via `[pty].human_presence_window`.
-pub const DEFAULT_HUMAN_PRESENCE_WINDOW: Duration = Duration::from_secs(300);
+pub const DEFAULT_HUMAN_PRESENCE_WINDOW: Duration =
+    Duration::from_secs(crate::config::DEFAULT_HUMAN_PRESENCE_WINDOW_SECS);
 
 /// Default dry-run grant expiry. Configurable via `[pty].floor_grant_ttl`.
 pub const DEFAULT_FLOOR_GRANT_TTL: Duration = Duration::from_secs(30);
+
+/// Default per-session automation credential TTL (15 minutes). Configurable via `[pty].automation_token_ttl`.
+pub const DEFAULT_AUTOMATION_TOKEN_TTL: Duration = Duration::from_secs(900);
 
 /// Maximum number of `request_id` decisions retained in memory for idempotency.
 /// Oldest entries are evicted FIFO once this bound is reached.
@@ -30,227 +37,8 @@ pub const MAX_FLOOR_IDEMPOTENCY_ENTRIES: usize = 256;
 /// Prefix distinguishing an automation credential from admin and attach tokens.
 pub const AUTOMATION_TOKEN_PREFIX: &str = "oab_aut_";
 
-/// Maximum OSC 7501 body length in bytes (excluding `ESC ] 7501 ;` and terminator).
-pub const MAX_OSC7501_BODY_BYTES: usize = 1024;
-
 /// Maximum length of a `request_id`.
 pub const MAX_REQUEST_ID_BYTES: usize = 128;
-
-// ---------------------------------------------------------------------------
-// OSC 7501 agent state sensing
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum BlockedKind {
-    Permission,
-    Question,
-    Auth,
-    Other,
-}
-
-impl BlockedKind {
-    fn parse(s: &str) -> Option<Self> {
-        match s {
-            "permission" => Some(Self::Permission),
-            "question" => Some(Self::Question),
-            "auth" => Some(Self::Auth),
-            "other" => Some(Self::Other),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum AgentState {
-    #[default]
-    Unknown,
-    Idle,
-    Working,
-    Done,
-    Blocked {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        kind: Option<BlockedKind>,
-    },
-    Error,
-    Other {
-        word: String,
-    },
-}
-
-impl AgentState {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Unknown => "unknown",
-            Self::Idle => "idle",
-            Self::Working => "working",
-            Self::Done => "done",
-            Self::Blocked { .. } => "blocked",
-            Self::Error => "error",
-            Self::Other { word } => word.as_str(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum OscParseMode {
-    Ground,
-    Esc,
-    OscPrefix(Vec<u8>),
-    OscBody(Vec<u8>),
-    OscEsc(Vec<u8>),
-}
-
-/// Streaming OSC 7501 parser for live PTY output.
-///
-/// Grammar: `ESC ] 7501 ; <body> (BEL | ST)` where `<body>` is at most
-/// [`MAX_OSC7501_BODY_BYTES`] bytes of `:`-separated `key=value` pairs.
-#[derive(Clone, Debug)]
-pub struct Osc7501Parser {
-    mode: OscParseMode,
-}
-
-impl Default for Osc7501Parser {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Osc7501Parser {
-    pub fn new() -> Self {
-        Self {
-            mode: OscParseMode::Ground,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.mode = OscParseMode::Ground;
-    }
-
-    /// Feed a chunk of live PTY output and return any valid state updates
-    /// parsed from complete OSC 7501 sequences in order.
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<AgentState> {
-        let mut updates = Vec::new();
-        for &b in bytes {
-            self.step(b, &mut updates);
-        }
-        updates
-    }
-
-    fn step(&mut self, b: u8, updates: &mut Vec<AgentState>) {
-        loop {
-            match std::mem::replace(&mut self.mode, OscParseMode::Ground) {
-                OscParseMode::Ground => {
-                    if b == 0x1b {
-                        self.mode = OscParseMode::Esc;
-                    }
-                    return;
-                }
-                OscParseMode::Esc => {
-                    if b == b']' {
-                        self.mode = OscParseMode::OscPrefix(Vec::with_capacity(8));
-                    } else if b == 0x1b {
-                        self.mode = OscParseMode::Esc;
-                    }
-                    return;
-                }
-                OscParseMode::OscPrefix(mut prefix) => {
-                    if b == 0x07 {
-                        return;
-                    }
-                    if b == 0x1b {
-                        self.mode = OscParseMode::Esc;
-                        return;
-                    }
-                    prefix.push(b);
-                    const TARGET: &[u8] = b"7501;";
-                    if TARGET.starts_with(&prefix) {
-                        if prefix.len() == TARGET.len() {
-                            self.mode = OscParseMode::OscBody(Vec::with_capacity(64));
-                        } else {
-                            self.mode = OscParseMode::OscPrefix(prefix);
-                        }
-                    }
-                    return;
-                }
-                OscParseMode::OscBody(mut body) => {
-                    if b == 0x07 {
-                        if let Some(state) = parse_osc7501_body(&body) {
-                            updates.push(state);
-                        }
-                        return;
-                    }
-                    if b == 0x1b {
-                        self.mode = OscParseMode::OscEsc(body);
-                        return;
-                    }
-                    if body.len() >= MAX_OSC7501_BODY_BYTES {
-                        // Oversized body: discard as a whole.
-                        return;
-                    }
-                    body.push(b);
-                    self.mode = OscParseMode::OscBody(body);
-                    return;
-                }
-                OscParseMode::OscEsc(body) => {
-                    if b == b'\\' {
-                        if let Some(state) = parse_osc7501_body(&body) {
-                            updates.push(state);
-                        }
-                        return;
-                    }
-                    // Truncated sequence interrupted by another ESC: drop body
-                    // and re-evaluate `b` from Esc.
-                    self.mode = OscParseMode::Esc;
-                }
-            }
-        }
-    }
-}
-
-fn is_valid_word(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
-}
-
-fn parse_osc7501_body(body: &[u8]) -> Option<AgentState> {
-    let text = std::str::from_utf8(body).ok()?;
-    if text.is_empty() || text == "?" {
-        return None;
-    }
-    let mut state_word: Option<&str> = None;
-    let mut kind_word: Option<&str> = None;
-
-    for field in text.split(':') {
-        let (key, val) = field.split_once('=')?;
-        if !is_valid_word(key) || !is_valid_word(val) {
-            return None;
-        }
-        // First occurrence of a key wins.
-        match key {
-            "state" if state_word.is_none() => state_word = Some(val),
-            "kind" if kind_word.is_none() => kind_word = Some(val),
-            _ => {}
-        }
-    }
-
-    let state = state_word?;
-    Some(match state {
-        "idle" => AgentState::Idle,
-        "working" => AgentState::Working,
-        "done" => AgentState::Done,
-        "blocked" => AgentState::Blocked {
-            kind: kind_word.and_then(BlockedKind::parse),
-        },
-        "error" => AgentState::Error,
-        other => AgentState::Other {
-            word: other.to_owned(),
-        },
-    })
-}
 
 // ---------------------------------------------------------------------------
 // Draft rule on human input bytes
@@ -316,6 +104,16 @@ impl DraftTracker {
             return;
         }
 
+        if b == 0x1b {
+            // Stray ESC inside an incomplete CSI sequence aborts the partial
+            // buffer and starts a fresh ESC sequence so `\x1b[\x1b[13u` and
+            // `\x1b[\x1b[201~` re-align properly.
+            self.esc_buf.clear();
+            self.esc_buf.push(0x1b);
+            self.draft_pending = true;
+            return;
+        }
+
         self.esc_buf.push(b);
         if (0x40..=0x7e).contains(&b) {
             if self.esc_buf == b"\x1b[200~" {
@@ -373,6 +171,7 @@ impl FloorRefusalReason {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FloorRequest {
     pub request_id: String,
     pub text_sha256: String,
@@ -427,14 +226,34 @@ struct IdempotencyKey {
     generation: Generation,
     credential_fingerprint: String,
     request_id: String,
+    text_sha256: String,
+    text_len: u64,
 }
 
-/// Bounded FIFO cache for `request_id` idempotency.
 #[derive(Debug)]
-pub struct FloorIdempotencyCache {
+struct InFlightSlot {
+    state: parking_lot::Mutex<Option<Option<FloorDecision>>>,
+    cv: parking_lot::Condvar,
+}
+
+#[derive(Debug)]
+struct FloorIdempotencyInner {
     capacity: usize,
     order: VecDeque<IdempotencyKey>,
     entries: HashMap<IdempotencyKey, FloorDecision>,
+    in_flight: HashMap<IdempotencyKey, Arc<InFlightSlot>>,
+}
+
+enum ClaimOutcome {
+    Hit(FloorDecision),
+    Leader(Arc<InFlightSlot>),
+}
+
+/// Bounded FIFO cache for `request_id` idempotency with atomic in-flight
+/// deduplication so concurrent identical requests evaluate and audit at most once.
+#[derive(Debug)]
+pub struct FloorIdempotencyCache {
+    inner: parking_lot::Mutex<FloorIdempotencyInner>,
 }
 
 impl Default for FloorIdempotencyCache {
@@ -445,19 +264,23 @@ impl Default for FloorIdempotencyCache {
 
 impl FloorIdempotencyCache {
     pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
         Self {
-            capacity: capacity.max(1),
-            order: VecDeque::with_capacity(capacity.min(MAX_FLOOR_IDEMPOTENCY_ENTRIES)),
-            entries: HashMap::new(),
+            inner: parking_lot::Mutex::new(FloorIdempotencyInner {
+                capacity: cap,
+                order: VecDeque::with_capacity(cap.min(MAX_FLOOR_IDEMPOTENCY_ENTRIES)),
+                entries: HashMap::new(),
+                in_flight: HashMap::new(),
+            }),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.inner.lock().entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.inner.lock().entries.is_empty()
     }
 
     pub fn get(
@@ -466,40 +289,69 @@ impl FloorIdempotencyCache {
         generation: Generation,
         credential_fingerprint: &str,
         request_id: &str,
+        text_sha256: &str,
+        text_len: u64,
     ) -> Option<FloorDecision> {
         let key = IdempotencyKey {
             session: session.clone(),
             generation,
             credential_fingerprint: credential_fingerprint.to_owned(),
             request_id: request_id.to_owned(),
+            text_sha256: text_sha256.to_owned(),
+            text_len,
         };
-        self.entries.get(&key).cloned()
+        self.inner.lock().entries.get(&key).cloned()
     }
 
-    pub fn insert(
-        &mut self,
-        session: SessionName,
-        generation: Generation,
-        credential_fingerprint: String,
-        request_id: String,
-        decision: FloorDecision,
-    ) {
-        let key = IdempotencyKey {
-            session,
-            generation,
-            credential_fingerprint,
-            request_id,
-        };
-        if self.entries.contains_key(&key) {
-            return;
+    fn claim_or_wait(&self, key: &IdempotencyKey) -> ClaimOutcome {
+        loop {
+            let slot = {
+                let mut guard = self.inner.lock();
+                if let Some(decision) = guard.entries.get(key) {
+                    return ClaimOutcome::Hit(decision.clone());
+                }
+                if let Some(existing) = guard.in_flight.get(key) {
+                    Arc::clone(existing)
+                } else {
+                    let slot = Arc::new(InFlightSlot {
+                        state: parking_lot::Mutex::new(None),
+                        cv: parking_lot::Condvar::new(),
+                    });
+                    guard.in_flight.insert(key.clone(), Arc::clone(&slot));
+                    return ClaimOutcome::Leader(slot);
+                }
+            };
+
+            let mut state_guard = slot.state.lock();
+            while state_guard.is_none() {
+                slot.cv.wait(&mut state_guard);
+            }
+            if let Some(Some(decision)) = state_guard.as_ref() {
+                return ClaimOutcome::Hit(decision.clone());
+            }
+            // Leader failed with uncached `audit_unavailable`; loop to re-claim.
         }
-        while self.order.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+    }
+
+    fn finish(&self, key: IdempotencyKey, slot: &InFlightSlot, decision: Option<FloorDecision>) {
+        {
+            let mut guard = self.inner.lock();
+            guard.in_flight.remove(&key);
+            if let Some(ref d) = decision {
+                if !guard.entries.contains_key(&key) {
+                    while guard.order.len() >= guard.capacity {
+                        if let Some(oldest) = guard.order.pop_front() {
+                            guard.entries.remove(&oldest);
+                        }
+                    }
+                    guard.order.push_back(key.clone());
+                    guard.entries.insert(key, d.clone());
+                }
             }
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, decision);
+        let mut state_guard = slot.state.lock();
+        *state_guard = Some(decision);
+        slot.cv.notify_all();
     }
 }
 
@@ -511,6 +363,7 @@ pub struct FloorSessionView {
     pub session: SessionName,
     pub generation: Generation,
     pub alive: bool,
+    pub attached: bool,
     pub agent_state: AgentState,
     pub agent_state_age_secs: Option<u64>,
     pub last_human_input: Option<Instant>,
@@ -520,13 +373,13 @@ pub struct FloorSessionView {
 
 /// Evaluate a dry-run floor request with write-ahead audit.
 ///
-/// 1. Check idempotency cache; if hit, return cached decision without
-///    re-evaluating or writing audit records.
+/// 1. Atomically claim or wait on the idempotency key; if cached, return the
+///    cached decision without re-evaluating or writing audit records.
 /// 2. Write `floor_requested` audit record. If it fails, return
-///    `audit_unavailable` without evaluating any other check.
+///    `audit_unavailable` without evaluating any other check or caching.
 /// 3. Evaluate all checks in precedence order, collecting all failing checks.
 /// 4. Write `floor_granted` or `floor_refused` audit record. If it fails,
-///    return `audit_unavailable` instead of the decision.
+///    return `audit_unavailable` instead of the decision (without caching).
 /// 5. Cache and return the decision.
 #[derive(Clone, Copy, Debug)]
 pub struct FloorEvalTiming {
@@ -541,16 +394,21 @@ pub fn evaluate_floor(
     credential_fingerprint: &str,
     timing: FloorEvalTiming,
     audit: &AuditLogger,
-    cache: &parking_lot::Mutex<FloorIdempotencyCache>,
+    cache: &FloorIdempotencyCache,
 ) -> FloorDecision {
-    if let Some(cached) = cache.lock().get(
-        &view.session,
-        view.generation,
-        credential_fingerprint,
-        &req.request_id,
-    ) {
-        return cached;
-    }
+    let key = IdempotencyKey {
+        session: view.session.clone(),
+        generation: view.generation,
+        credential_fingerprint: credential_fingerprint.to_owned(),
+        request_id: req.request_id.clone(),
+        text_sha256: req.text_sha256.clone(),
+        text_len: req.text_len,
+    };
+
+    let slot = match cache.claim_or_wait(&key) {
+        ClaimOutcome::Hit(cached) => return cached,
+        ClaimOutcome::Leader(slot) => slot,
+    };
 
     let requested_event = AuditEvent::new(AuditKind::FloorRequested)
         .session(&view.session, view.generation)
@@ -560,6 +418,7 @@ pub fn evaluate_floor(
         .dry_run(true);
 
     if audit.record(requested_event).is_err() {
+        cache.finish(key, &slot, None);
         return FloorDecision::Refused {
             dry_run: true,
             request_id: req.request_id.clone(),
@@ -609,6 +468,7 @@ pub fn evaluate_floor(
     };
 
     if audit.record(decision_event).is_err() {
+        cache.finish(key, &slot, None);
         return FloorDecision::Refused {
             dry_run: true,
             request_id: req.request_id.clone(),
@@ -618,14 +478,7 @@ pub fn evaluate_floor(
         };
     }
 
-    cache.lock().insert(
-        view.session.clone(),
-        view.generation,
-        credential_fingerprint.to_owned(),
-        req.request_id.clone(),
-        decision.clone(),
-    );
-
+    cache.finish(key, &slot, Some(decision.clone()));
     decision
 }
 
@@ -637,19 +490,22 @@ fn collect_failing_checks(
     let mut failing = Vec::new();
 
     // Precedence: unknown_state, blocked, not_idle, human_present, draft_pending, foreground_not_agent.
-    match &view.agent_state {
+    match view.agent_state {
         AgentState::Unknown => failing.push(FloorRefusalReason::UnknownState),
-        AgentState::Blocked { .. } => failing.push(FloorRefusalReason::Blocked),
+        AgentState::Blocked => failing.push(FloorRefusalReason::Blocked),
         AgentState::Idle => {}
-        AgentState::Working | AgentState::Done | AgentState::Error | AgentState::Other { .. } => {
+        AgentState::Working | AgentState::Done | AgentState::Error | AgentState::Other => {
             failing.push(FloorRefusalReason::NotIdle);
         }
     }
 
-    let human_present = view
-        .last_human_input
-        .map(|ts| now.saturating_duration_since(ts) < human_presence_window)
-        .unwrap_or(false);
+    let human_present = view.attached
+        && HumanPresenceSnapshot::from_last_input(
+            view.last_human_input,
+            human_presence_window,
+            now,
+        )
+        .present;
     if human_present {
         failing.push(FloorRefusalReason::HumanPresent);
     }
@@ -658,7 +514,7 @@ fn collect_failing_checks(
         failing.push(FloorRefusalReason::DraftPending);
     }
 
-    if !view.foreground_is_agent {
+    if !view.alive || !view.foreground_is_agent {
         failing.push(FloorRefusalReason::ForegroundNotAgent);
     }
 
@@ -749,7 +605,16 @@ impl AutomationTokenStore {
         let fingerprint = hash_fingerprint(&hash);
         let expires_at = Instant::now() + self.ttl;
 
-        self.entries.lock().insert(
+        let mut guard = self.entries.lock();
+        self.audit
+            .record(
+                AuditEvent::new(AuditKind::AutomationTokenMinted)
+                    .session(&session, generation)
+                    .fingerprint(fingerprint.clone()),
+            )
+            .map_err(|e| Error::AuditUnavailable(e.to_string()))?;
+
+        guard.insert(
             session.clone(),
             StoredAutomationToken {
                 hash,
@@ -757,12 +622,6 @@ impl AutomationTokenStore {
                 fingerprint: fingerprint.clone(),
                 expires_at,
             },
-        );
-
-        self.audit.record_best_effort(
-            AuditEvent::new(AuditKind::AutomationTokenMinted)
-                .session(&session, generation)
-                .fingerprint(fingerprint.clone()),
         );
 
         Ok(MintedAutomationToken {
@@ -776,14 +635,19 @@ impl AutomationTokenStore {
         })
     }
 
-    pub fn revoke(&self, session: &SessionName) {
-        if let Some(removed) = self.entries.lock().remove(session) {
-            self.audit.record_best_effort(
-                AuditEvent::new(AuditKind::AutomationTokenRevoked)
-                    .session(session, removed.generation)
-                    .fingerprint(removed.fingerprint),
-            );
+    pub fn revoke(&self, session: &SessionName) -> Result<(), Error> {
+        let mut guard = self.entries.lock();
+        if let Some(existing) = guard.get(session) {
+            self.audit
+                .record(
+                    AuditEvent::new(AuditKind::AutomationTokenRevoked)
+                        .session(session, existing.generation)
+                        .fingerprint(existing.fingerprint.clone()),
+                )
+                .map_err(|e| Error::AuditUnavailable(e.to_string()))?;
+            guard.remove(session);
         }
+        Ok(())
     }
 }
 
@@ -856,60 +720,7 @@ mod tests {
     use parking_lot::Mutex;
 
     #[test]
-    fn osc7501_parses_bel_and_st_and_ignores_malformed_and_oversized() {
-        let mut parser = Osc7501Parser::new();
-        assert_eq!(
-            parser.feed(b"\x1b]7501;state=idle:app=kiro\x07"),
-            vec![AgentState::Idle]
-        );
-        assert_eq!(
-            parser.feed(b"\x1b]7501;state=working\x1b\\"),
-            vec![AgentState::Working]
-        );
-        assert_eq!(
-            parser.feed(b"\x1b]7501;state=blocked:kind=permission\x07"),
-            vec![AgentState::Blocked {
-                kind: Some(BlockedKind::Permission)
-            }]
-        );
-        // First occurrence wins, non-blocked drops kind.
-        assert_eq!(
-            parser.feed(b"\x1b]7501;state=idle:state=working:kind=permission\x07"),
-            vec![AgentState::Idle]
-        );
-        // Capability query ignored.
-        assert!(parser.feed(b"\x1b]7501;?\x07").is_empty());
-        // Missing state ignored.
-        assert!(parser.feed(b"\x1b]7501;app=kiro\x07").is_empty());
-        // Oversized body (>1024 bytes) ignored, subsequent sequence still parses.
-        let mut oversized = Vec::from(&b"\x1b]7501;state=idle:"[..]);
-        oversized.extend(std::iter::repeat_n(b'a', 1025));
-        oversized.extend_from_slice(b"\x07\x1b]7501;state=done\x07");
-        assert_eq!(parser.feed(&oversized), vec![AgentState::Done]);
-    }
-
-    #[test]
-    fn osc7501_byte_boundary_splitting_matches_whole_stream() {
-        let stream =
-            b"prefix\x1b]7501;state=working\x07mid\x1b]7501;state=blocked:kind=auth\x1b\\end";
-        let expected = Osc7501Parser::new().feed(stream);
-        for split in 0..stream.len() {
-            let mut p = Osc7501Parser::new();
-            let mut got = p.feed(&stream[..split]);
-            got.extend(p.feed(&stream[split..]));
-            assert_eq!(got, expected, "split at {split}");
-        }
-        // Byte-by-byte
-        let mut p = Osc7501Parser::new();
-        let mut got = Vec::new();
-        for chunk in stream.chunks(1) {
-            got.extend(p.feed(chunk));
-        }
-        assert_eq!(got, expected);
-    }
-
-    #[test]
-    fn draft_rule_matches_shepherd_spec() {
+    fn draft_rule_matches_shepherd_spec_and_stray_esc_realigns() {
         let mut draft = DraftTracker::new();
         assert!(!draft.is_draft_pending());
 
@@ -943,9 +754,25 @@ mod tests {
         draft.on_human_bytes(b"u");
         assert!(!draft.is_draft_pending());
 
+        // Stray ESC before CSI 13 u re-aligns and clears draft_pending (F9b)
+        draft.on_human_bytes(b"typed");
+        assert!(draft.is_draft_pending());
+        draft.on_human_bytes(b"\x1b[\x1b[13u");
+        assert!(!draft.is_draft_pending());
+
         // CR inside bracketed paste does NOT clear
         draft.on_human_bytes(b"\x1b[200~line1\rline2\x1b[201~");
         assert!(draft.is_draft_pending());
+
+        // Stray ESC before CSI 201~ re-aligns and exits bracketed paste (F9b)
+        draft.on_human_bytes(b"\x1b[200~abc\x1b[\x1b[201~\r");
+        assert!(!draft.is_draft_pending());
+    }
+
+    #[test]
+    fn floor_request_denies_unknown_fields() {
+        let raw = r#"{"request_id":"r1","text_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text_len":5,"text":"secret"}"#;
+        assert!(serde_json::from_str::<FloorRequest>(raw).is_err());
     }
 
     #[derive(Debug, Default)]
@@ -977,6 +804,7 @@ mod tests {
             session: SessionName::parse("s1").unwrap(),
             generation: Generation(1),
             alive: true,
+            attached: true,
             agent_state: AgentState::Idle,
             agent_state_age_secs: Some(1),
             last_human_input: None,
@@ -989,7 +817,7 @@ mod tests {
     fn precedence_and_all_failing_checks_in_audit() {
         let sink = Arc::new(RecordingSink::default());
         let audit = AuditLogger::with_sink(sink.clone());
-        let cache = Mutex::new(FloorIdempotencyCache::default());
+        let cache = FloorIdempotencyCache::default();
         let now = Instant::now();
 
         let mut view = base_view();
@@ -1034,10 +862,38 @@ mod tests {
     }
 
     #[test]
+    fn dead_session_is_always_refused_never_granted() {
+        let sink = Arc::new(RecordingSink::default());
+        let audit = AuditLogger::with_sink(sink);
+        let cache = FloorIdempotencyCache::default();
+        let mut view = base_view();
+        view.alive = false;
+        let decision = evaluate_floor(
+            &view,
+            &sample_req("dead-1"),
+            "h:1",
+            FloorEvalTiming {
+                human_presence_window: DEFAULT_HUMAN_PRESENCE_WINDOW,
+                grant_ttl: DEFAULT_FLOOR_GRANT_TTL,
+                now: Instant::now(),
+            },
+            &audit,
+            &cache,
+        );
+        assert!(matches!(
+            decision,
+            FloorDecision::Refused {
+                reason: FloorRefusalReason::ForegroundNotAgent,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn idempotency_cache_is_bounded_and_does_not_write_audit_twice() {
         let sink = Arc::new(RecordingSink::default());
         let audit = AuditLogger::with_sink(sink.clone());
-        let cache = Mutex::new(FloorIdempotencyCache::new(3));
+        let cache = FloorIdempotencyCache::new(3);
         let now = Instant::now();
         let view = base_view();
 
@@ -1082,11 +938,59 @@ mod tests {
                 &cache,
             );
         }
-        assert_eq!(cache.lock().len(), 3);
-        // r1 was evicted
+        assert_eq!(cache.len(), 3);
+        let req1 = sample_req("r1");
         assert!(cache
-            .lock()
-            .get(&view.session, view.generation, "h:1", "r1")
+            .get(
+                &view.session,
+                view.generation,
+                "h:1",
+                "r1",
+                &req1.text_sha256,
+                req1.text_len
+            )
             .is_none());
+    }
+
+    #[test]
+    fn automation_token_mint_and_revoke_fail_closed_on_audit_failure() {
+        let sink = Arc::new(RecordingSink::default());
+        let audit = AuditLogger::with_sink(sink.clone());
+        let store = AutomationTokenStore::new(Duration::from_secs(60), audit);
+        let verifier = store.verifier();
+        let name = SessionName::parse("s1").unwrap();
+
+        // Fail audit on mint -> returns AuditUnavailable, token NOT stored
+        sink.fail.store(true, Ordering::SeqCst);
+        let err = store
+            .mint_for_session(name.clone(), Generation(1))
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::AuditUnavailable(_)));
+        assert!(verifier
+            .verify(&name, Generation(1), b"oab_aut_anything", None)
+            .is_err());
+
+        // Succeed on mint
+        sink.fail.store(false, Ordering::SeqCst);
+        let minted = store.mint_for_session(name.clone(), Generation(1)).unwrap();
+        assert!(verifier
+            .verify(&name, Generation(1), minted.plaintext.as_bytes(), None)
+            .is_ok());
+
+        // Fail audit on revoke -> returns AuditUnavailable, token remains valid
+        sink.fail.store(true, Ordering::SeqCst);
+        let err = store.revoke(&name).unwrap_err();
+        assert!(matches!(err, Error::AuditUnavailable(_)));
+        assert!(verifier
+            .verify(&name, Generation(1), minted.plaintext.as_bytes(), None)
+            .is_ok());
+
+        // Succeed on revoke -> token removed
+        sink.fail.store(false, Ordering::SeqCst);
+        store.revoke(&name).unwrap();
+        assert!(verifier
+            .verify(&name, Generation(1), minted.plaintext.as_bytes(), None)
+            .is_err());
     }
 }

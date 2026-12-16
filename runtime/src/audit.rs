@@ -206,8 +206,49 @@ pub trait AuditSink: Send + Sync + fmt::Debug {
     fn write(&self, event: &AuditEvent) -> Result<(), AuditError>;
 }
 
-/// The initial audit sink is tracing. Keeping it small lets server/session code
-/// use a single structured path without accumulating plaintext-prone ad-hoc logs.
+/// Fallible audit sink that writes one JSON line per [`AuditEvent`] directly
+/// to a [`std::io::Write`] target (in production, `stderr`), independent of
+/// `RUST_LOG` filtering. Any write or flush error returns [`AuditError`] so
+/// write-ahead callers fail closed.
+pub struct WriterAuditSink<W: std::io::Write + Send> {
+    writer: parking_lot::Mutex<W>,
+}
+
+impl<W: std::io::Write + Send> fmt::Debug for WriterAuditSink<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriterAuditSink").finish_non_exhaustive()
+    }
+}
+
+impl<W: std::io::Write + Send> WriterAuditSink<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer: parking_lot::Mutex::new(writer),
+        }
+    }
+}
+
+impl<W: std::io::Write + Send> AuditSink for WriterAuditSink<W> {
+    fn write(&self, event: &AuditEvent) -> Result<(), AuditError> {
+        let mut line = serde_json::to_vec(event)
+            .map_err(|e| AuditError(format!("serialize audit event: {e}")))?;
+        line.push(b'\n');
+        let mut guard = self.writer.lock();
+        guard
+            .write_all(&line)
+            .map_err(|e| AuditError(format!("write audit event: {e}")))?;
+        guard
+            .flush()
+            .map_err(|e| AuditError(format!("flush audit event: {e}")))?;
+        Ok(())
+    }
+}
+
+/// Structured audit logger.
+///
+/// Production uses [`AuditLogger::production_stderr`] so every audit record is
+/// written and flushed as JSONL to `stderr` regardless of `RUST_LOG` level, and
+/// write/flush failures propagate to write-ahead callers.
 #[derive(Clone, Debug, Default)]
 pub struct AuditLogger {
     sink: Option<Arc<dyn AuditSink>>,
@@ -222,12 +263,17 @@ impl AuditLogger {
         Self { sink: Some(sink) }
     }
 
+    /// Production audit logger backed by a fallible `stderr` JSON-lines sink.
+    pub fn production_stderr() -> Self {
+        Self::with_sink(Arc::new(WriterAuditSink::new(std::io::stderr())))
+    }
+
     /// Record an audit event, returning whether the sink accepted it.
     ///
-    /// Write-ahead callers (floor requests) MUST check this result and refuse
-    /// the action if it fails. Existing lifecycle callers should use
-    /// [`Self::record_best_effort`] so an audit failure never blocks or delays
-    /// operator attach or keystrokes.
+    /// Write-ahead callers (floor requests, credential mint/revoke) MUST check
+    /// this result and refuse the action if it fails. Existing lifecycle callers
+    /// should use [`Self::record_best_effort`] so an audit failure never blocks
+    /// or delays operator attach or keystrokes.
     #[must_use = "floor audit must check result; lifecycle events should use record_best_effort"]
     pub fn record(&self, event: AuditEvent) -> Result<(), AuditError> {
         if let Some(sink) = &self.sink {
