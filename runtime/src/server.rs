@@ -582,6 +582,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/sessions", get(admin_list).post(admin_create))
         .route("/admin/sessions/{session}", delete(admin_kill))
         .route("/admin/sessions/{session}/renew", post(admin_renew))
+        .route("/admin/sessions/{session}/state", get(admin_session_state))
         .route("/admin/sessions/{session}/restart", post(admin_restart))
         .route(
             "/admin/sessions/{session}/tools-attach",
@@ -1286,6 +1287,25 @@ fn acp_summary(state: &AppState) -> serde_json::Value {
 #[cfg(not(unix))]
 fn acp_summary(_state: &AppState) -> serde_json::Value {
     serde_json::Value::Null
+}
+
+async fn admin_session_state(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
+    }
+    let name = match SessionName::parse(&session) {
+        Ok(name) => name,
+        Err(error) => return error_response(&error),
+    };
+    match state.manager.session_state(&name) {
+        Some(report) => Json(report).into_response(),
+        None => error_response(&Error::NotFound(name)),
+    }
 }
 
 async fn admin_list(

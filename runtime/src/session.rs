@@ -37,8 +37,11 @@
 use crate::audit::{AuditEvent, AuditKind, AuditLogger, TerminationClass};
 use crate::capproxy::CapabilityProxy;
 use crate::close_code;
-use crate::config::PtyConfig;
+use crate::config::{PtyConfig, DEFAULT_HUMAN_PRESENCE_WINDOW_SECS};
 use crate::killdomain::{KillDomain, KillDomainTier, SessionKillDomain, TeardownOutcome};
+use crate::osc7501::{
+    AgentState, AgentStateSnapshot, BlockedKind, HumanPresenceSnapshot, Osc7501Parser,
+};
 use crate::ringbuf::{ByteQueue, Push, QueueBounds, Replay, RingBuffer};
 use crate::termfilter::TermFilter;
 use crate::token::{MintedAttachToken, TokenStore};
@@ -163,6 +166,8 @@ pub struct SessionPolicy {
     pub takeover_window: Duration,
     /// `SIGTERM`→`SIGKILL` grace handed to the kill domain.
     pub teardown_grace: Duration,
+    /// Window within which a human keystroke marks the operator as present.
+    pub human_presence_window: Duration,
 }
 
 impl Default for SessionPolicy {
@@ -176,6 +181,7 @@ impl Default for SessionPolicy {
             max_takeovers_per_window: MAX_TAKEOVERS_PER_WINDOW,
             takeover_window: TAKEOVER_WINDOW,
             teardown_grace: TEARDOWN_GRACE,
+            human_presence_window: Duration::from_secs(DEFAULT_HUMAN_PRESENCE_WINDOW_SECS),
         }
     }
 }
@@ -187,6 +193,7 @@ impl SessionPolicy {
         Self {
             detached_idle_ttl: config.detached_idle_ttl,
             absolute_ttl: config.absolute_session_ttl,
+            human_presence_window: config.human_presence_window,
             ..Self::default()
         }
     }
@@ -655,6 +662,10 @@ struct SessionIo {
     /// Retained scrollback. Always locked *after* the state lock.
     buffer: Mutex<RingBuffer>,
     alive: AtomicBool,
+    /// Streaming OSC 7501 parser fed once per live output chunk (leaf lock).
+    osc7501: Mutex<Osc7501Parser>,
+    /// Timestamp of the last non-filtered keystroke chunk from an attach client (leaf lock).
+    last_human_input: Mutex<Option<std::time::Instant>>,
 }
 
 impl SessionIo {
@@ -856,6 +867,7 @@ impl Session {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => InputError::Backpressure,
                 tokio::sync::mpsc::error::TrySendError::Closed(_) => InputError::Evicted,
             })?;
+        *self.io.last_human_input.lock() = Some(std::time::Instant::now());
         self.io.touch(self.epoch);
         Ok(())
     }
@@ -939,6 +951,55 @@ impl Session {
     pub fn total_written(&self) -> u64 {
         self.io.buffer.lock().total_written()
     }
+
+    /// Snapshot of the agent self-reported OSC 7501 state at `now`.
+    pub fn agent_state_at(&self, now: std::time::Instant) -> AgentStateSnapshot {
+        self.io.osc7501.lock().snapshot_at(now)
+    }
+
+    /// Snapshot of human presence at `now` for the configured `window`.
+    pub fn human_presence_at(
+        &self,
+        now: std::time::Instant,
+        window: Duration,
+    ) -> HumanPresenceSnapshot {
+        let last_input = *self.io.last_human_input.lock();
+        HumanPresenceSnapshot::from_last_input(last_input, window, now)
+    }
+
+    /// Combined read-only state and presence report at `now`.
+    pub fn state_report_at(&self, now: std::time::Instant, window: Duration) -> SessionStateReport {
+        let (generation, attached) = {
+            let state = self.state.lock();
+            (state.generation.0, state.owner_conn != ConnGeneration(0))
+        };
+        let agent = self.agent_state_at(now);
+        let human_presence = self.human_presence_at(now, window);
+        SessionStateReport {
+            session: self.name.as_str().to_owned(),
+            generation,
+            alive: self.io.alive.load(Ordering::Acquire),
+            attached,
+            state: agent.state,
+            kind: agent.kind,
+            state_age_ms: agent.state_age_ms,
+            human_presence,
+        }
+    }
+}
+
+/// Read-only per-session state and human-presence report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SessionStateReport {
+    pub session: String,
+    pub generation: u64,
+    pub alive: bool,
+    pub attached: bool,
+    pub state: AgentState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockedKind>,
+    pub state_age_ms: Option<u64>,
+    pub human_presence: HumanPresenceSnapshot,
 }
 
 /// Snapshot for admin `list` output.
@@ -954,6 +1015,8 @@ pub struct SessionStatus {
     /// per session.
     pub teardown_best_effort: bool,
     pub absolute_ttl_best_effort: bool,
+    pub agent_state: AgentStateSnapshot,
+    pub human_presence: HumanPresenceSnapshot,
 }
 
 /// Counters the integrator exposes as metrics.
@@ -1142,22 +1205,46 @@ impl SessionManager {
 
     pub fn list(&self) -> Vec<SessionStatus> {
         let sessions: Vec<Arc<Session>> = self.state.lock().sessions.values().cloned().collect();
+        let now = std::time::Instant::now();
+        let window = self.policy.human_presence_window;
         sessions
             .into_iter()
             .map(|session| {
-                let state = session.state.lock();
+                let (generation, attached) = {
+                    let state = session.state.lock();
+                    (state.generation.0, state.owner_conn != ConnGeneration(0))
+                };
+                let agent_state = session.agent_state_at(now);
+                let human_presence = session.human_presence_at(now, window);
                 SessionStatus {
                     name: session.name.as_str().to_owned(),
-                    generation: state.generation.0,
+                    generation,
                     alive: session.io.alive.load(Ordering::Acquire),
-                    attached: state.owner_conn != ConnGeneration(0),
+                    attached,
                     bytes_written: session.io.buffer.lock().total_written(),
                     tier: self.kill.tier(),
                     teardown_best_effort: self.kill.tier().is_best_effort(),
                     absolute_ttl_best_effort: self.kill.tier().is_best_effort(),
+                    agent_state,
+                    human_presence,
                 }
             })
             .collect()
+    }
+
+    /// Read-only per-session state and human-presence report using the current clock.
+    pub fn session_state(&self, name: &SessionName) -> Option<SessionStateReport> {
+        self.session_state_at(name, std::time::Instant::now())
+    }
+
+    /// Read-only per-session state and human-presence report at `now`.
+    pub fn session_state_at(
+        &self,
+        name: &SessionName,
+        now: std::time::Instant,
+    ) -> Option<SessionStateReport> {
+        let session = self.get(name)?;
+        Some(session.state_report_at(now, self.policy.human_presence_window))
     }
 
     pub fn get(&self, name: &SessionName) -> Option<Arc<Session>> {
@@ -1339,6 +1426,8 @@ impl SessionManager {
             subscriber: Mutex::new(None),
             buffer: Mutex::new(RingBuffer::with_scrollback_kib(self.config.scrollback_kib)),
             alive: AtomicBool::new(true),
+            osc7501: Mutex::new(Osc7501Parser::new()),
+            last_human_input: Mutex::new(None),
         });
         let (input_tx, input_rx) = tokio::sync::mpsc::channel::<InputChunk>(INPUT_QUEUE_CHUNKS);
         let session = Arc::new(Session {
@@ -2019,6 +2108,9 @@ impl SessionManager {
             }
             None => std::borrow::Cow::Borrowed(bytes),
         };
+        // Read-only tap: parse live PTY output once before buffering/forwarding.
+        // Replay from the ring buffer never re-enters this path.
+        session.io.osc7501.lock().process(&forwarded);
         // Buffer lock only. The state lock is never on the output path, so a
         // busy session cannot slow an attach, a renew, or a teardown.
         session.io.buffer.lock().write(&forwarded);

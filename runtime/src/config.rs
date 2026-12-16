@@ -23,6 +23,9 @@ use toml::Value;
 /// the bootstrap admin credential verifier.
 pub const BOOTSTRAP_CREDENTIAL_ROTATION_WARN_DAYS: u64 = 90;
 
+/// Default human-presence window in seconds (issue #99 / decision document D1 Q2).
+pub const DEFAULT_HUMAN_PRESENCE_WINDOW_SECS: u64 = 300;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KillDomainRequirement {
     Tier1Allowed,
@@ -107,6 +110,9 @@ pub struct PtyConfig {
     pub acp_argv: Vec<String>,
     /// Maximum concurrent ACP agent processes served on `acp_socket` (default 2).
     pub acp_max_agents: usize,
+    /// Window within which a human keystroke on the attach input stream marks
+    /// the operator as present (default `300s`).
+    pub human_presence_window: Duration,
 }
 
 const PTY_KEYS: &[&str] = &[
@@ -132,6 +138,7 @@ const PTY_KEYS: &[&str] = &[
     "acp_socket",
     "acp_argv",
     "acp_max_agents",
+    "human_presence_window",
 ];
 
 /// Parse and fail-closed validate a delivered PTY projection.
@@ -214,6 +221,7 @@ pub fn validate_projection(input: &str) -> Result<PtyConfig, Error> {
         acp_socket: string_with_default(pty, "acp_socket", "")?.to_string(),
         acp_argv: string_array_with_default(pty, "acp_argv")?,
         acp_max_agents: usize_with_default(pty, "acp_max_agents", 2)?,
+        human_presence_window: duration_with_default(pty, "human_presence_window", "300s")?,
     };
     validate_lifecycle(&config)?;
     validate_admission(&config)?;

@@ -846,3 +846,48 @@ requests and which confers no admin or attach rights.
 implement it is described completely by §§1–9; a client that implements
 only §§1–9 remains a complete, conformant client, and §8's minimum viable
 client is unchanged.
+
+### 10.1 Read-only session state and human presence (`GET /admin/sessions/{session}/state`)
+
+Implemented as the read-only sensing slice of §10 (no floor grant or PTY write path):
+
+- **Owner-only, read-only:** `GET /admin/sessions/{session}/state` requires the
+  admin credential (`admin_gate`) and returns `200` with JSON:
+  ```json
+  {
+    "session": "work",
+    "generation": 1,
+    "alive": true,
+    "attached": true,
+    "state": "blocked",
+    "kind": "permission",
+    "state_age_ms": 420,
+    "human_presence": {
+      "present": true,
+      "last_input_age_ms": 1500,
+      "window_secs": 300
+    }
+  }
+  ```
+  It is never exposed on the loopback tools listener (`/mcp`) or to the
+  session's own shell.
+- **OSC 7501 grammar** (pinned to `openabdev/openab-shepherd` commit
+  `19a5370cc86181fb14789fe22bd5151b7b405832`, `docs/adr/native-core.md#L118-L135`):
+  - `ESC ] 7501 ; <body>` terminated by `BEL` (`0x07`) or `ST` (`ESC \`).
+  - `<body>` is at most 1024 bytes; oversized, truncated, or malformed sequences
+    are discarded without changing state.
+  - `<body>` splits on `:` into ASCII `key=value` fields (split at the first
+    `=`). `state` is required; unknown keys are ignored; the first occurrence of
+    a key wins.
+  - Valid words (`state` and `kind`) are 1–32 bytes of `[a-z0-9_-]`.
+  - Reported states: `idle`, `working`, `done`, `blocked`, `error`, `other`
+    (for any other well-formed `state` word), or `unknown` (before any valid
+    report or after `restart_in_place`).
+  - `kind` is retained only for `blocked` when it is one of `permission`,
+    `question`, `auth`, or `other`, and dropped otherwise.
+  - Capability queries (`7501;?`) pass through unchanged and are not answered by
+    the runtime.
+- **Human presence:** updated only by non-filtered keystroke bytes on the attach
+  input stream (not by WebSocket pongs or stripped capability replies). The
+  presence window is configured via `[pty].human_presence_window` (default
+  `300s`).
