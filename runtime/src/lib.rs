@@ -30,6 +30,7 @@ pub mod config;
 pub mod containment;
 pub mod hook;
 pub mod killdomain;
+pub mod osc7501;
 pub mod ringbuf;
 pub mod seed;
 pub mod server;
