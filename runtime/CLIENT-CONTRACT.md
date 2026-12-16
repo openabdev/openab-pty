@@ -882,9 +882,9 @@ no Shepherd automation credential, and no PTY write path):
   `kind` is omitted when absent; `state_age_ms` and
   `human_presence.last_input_age_ms` are `null` before any report or human
   input. Error responses: `400` on invalid session name, `401` on
-  missing/invalid/non-admin credential (`413` on oversized credential, `429`
-  when source backoff is active, `503` when verification concurrency is busy),
-  `404` on unknown session, and `405` on non-`GET`/`HEAD` methods. It is
+  missing/invalid/non-admin credential (`429` when source backoff is active,
+  `503` when verification concurrency is busy), `404` on unknown session, and
+  `405` on non-`GET`/`HEAD` methods. It is
   never exposed on the loopback tools listener (`/mcp`) or to the session's
   own shell.
 - **OSC 7501 grammar** (pinned to `openabdev/openab-shepherd` commit
