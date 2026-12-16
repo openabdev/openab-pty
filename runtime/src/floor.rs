@@ -1,0 +1,1028 @@
+//! Dry-run floor arbitration, draft tracking, and per-session automation
+//! credentials.
+//!
+//! Structural dry-run guarantee: [`evaluate_floor`] takes a read-only
+//! [`FloorSessionView`] and an [`AuditLogger`]. It has no handle to the PTY
+//! writer or input queue, so it cannot write a byte to the PTY under any
+//! circumstance.
+//!
+//! OSC 7501 agent-state sensing is shared with [`crate::osc7501`].
+
+use crate::audit::{hash_fingerprint, AuditEvent, AuditKind, AuditLogger};
+use crate::containment::SecretBytes;
+use crate::osc7501::{AgentState, HumanPresenceSnapshot};
+use crate::{Error, Generation, SessionName};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
+
+/// Default human-presence window (5 minutes). Configurable via `[pty].human_presence_window`.
+pub const DEFAULT_HUMAN_PRESENCE_WINDOW: Duration =
+    Duration::from_secs(crate::config::DEFAULT_HUMAN_PRESENCE_WINDOW_SECS);
+
+/// Default dry-run grant expiry. Configurable via `[pty].floor_grant_ttl`.
+pub const DEFAULT_FLOOR_GRANT_TTL: Duration = Duration::from_secs(30);
+
+/// Default per-session automation credential TTL (15 minutes). Configurable via `[pty].automation_token_ttl`.
+pub const DEFAULT_AUTOMATION_TOKEN_TTL: Duration = Duration::from_secs(900);
+
+/// Maximum number of `request_id` decisions retained in memory for idempotency.
+/// Oldest entries are evicted FIFO once this bound is reached.
+pub const MAX_FLOOR_IDEMPOTENCY_ENTRIES: usize = 256;
+
+/// Prefix distinguishing an automation credential from admin and attach tokens.
+pub const AUTOMATION_TOKEN_PREFIX: &str = "oab_aut_";
+
+/// Maximum length of a `request_id`.
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
+
+// ---------------------------------------------------------------------------
+// Draft rule on human input bytes
+// ---------------------------------------------------------------------------
+
+/// Structural draft tracker on the human's own input bytes.
+///
+/// - Any human byte sets `draft_pending`.
+/// - An unmodified CR (`\r`) or unmodified `CSI 13 u` (`\x1b[13u`) outside a
+///   bracketed paste clears `draft_pending`, unless bytes follow it.
+/// - LF (`\n`), modified Enter (e.g. `\x1b[13;2u`), cursor keys, timers, and
+///   turn advances never clear `draft_pending`.
+#[derive(Clone, Debug, Default)]
+pub struct DraftTracker {
+    draft_pending: bool,
+    in_bracketed_paste: bool,
+    esc_buf: Vec<u8>,
+}
+
+impl DraftTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_draft_pending(&self) -> bool {
+        self.draft_pending
+    }
+
+    pub fn clear(&mut self) {
+        self.draft_pending = false;
+        self.in_bracketed_paste = false;
+        self.esc_buf.clear();
+    }
+
+    pub fn on_human_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.step(b);
+        }
+    }
+
+    fn step(&mut self, b: u8) {
+        if self.esc_buf.is_empty() {
+            if b == 0x1b {
+                self.esc_buf.push(0x1b);
+                self.draft_pending = true;
+            } else {
+                self.draft_pending = !(b == b'\r' && !self.in_bracketed_paste);
+            }
+            return;
+        }
+
+        if self.esc_buf.len() == 1 {
+            if b == b'[' {
+                self.esc_buf.push(b'[');
+                self.draft_pending = true;
+            } else if b == 0x1b {
+                // Stay in Esc start.
+                self.draft_pending = true;
+            } else {
+                self.esc_buf.clear();
+                self.draft_pending = true;
+            }
+            return;
+        }
+
+        if b == 0x1b {
+            // Stray ESC inside an incomplete CSI sequence aborts the partial
+            // buffer and starts a fresh ESC sequence so `\x1b[\x1b[13u` and
+            // `\x1b[\x1b[201~` re-align properly.
+            self.esc_buf.clear();
+            self.esc_buf.push(0x1b);
+            self.draft_pending = true;
+            return;
+        }
+
+        self.esc_buf.push(b);
+        if (0x40..=0x7e).contains(&b) {
+            if self.esc_buf == b"\x1b[200~" {
+                self.in_bracketed_paste = true;
+            } else if self.esc_buf == b"\x1b[201~" {
+                self.in_bracketed_paste = false;
+            } else {
+                self.draft_pending = !(self.esc_buf == b"\x1b[13u" && !self.in_bracketed_paste);
+            }
+            self.esc_buf.clear();
+        } else if self.esc_buf.len() >= 16 {
+            self.esc_buf.clear();
+            self.draft_pending = true;
+        } else {
+            self.draft_pending = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Floor request, decision, reason codes, and idempotency
+// ---------------------------------------------------------------------------
+
+/// Closed set of floor refusal reason codes.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FloorRefusalReason {
+    AuditUnavailable,
+    UnknownState,
+    Blocked,
+    NotIdle,
+    HumanPresent,
+    DraftPending,
+    ForegroundNotAgent,
+    /// Reserved for live injection; never produced in dry-run mode.
+    ApprovalRequired,
+    /// Reserved for live injection; never produced in dry-run mode.
+    FloorBusy,
+}
+
+impl FloorRefusalReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AuditUnavailable => "audit_unavailable",
+            Self::UnknownState => "unknown_state",
+            Self::Blocked => "blocked",
+            Self::NotIdle => "not_idle",
+            Self::HumanPresent => "human_present",
+            Self::DraftPending => "draft_pending",
+            Self::ForegroundNotAgent => "foreground_not_agent",
+            Self::ApprovalRequired => "approval_required",
+            Self::FloorBusy => "floor_busy",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloorRequest {
+    pub request_id: String,
+    pub text_sha256: String,
+    pub text_len: u64,
+}
+
+impl FloorRequest {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.request_id.is_empty()
+            || self.request_id.len() > MAX_REQUEST_ID_BYTES
+            || !self
+                .request_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        {
+            return Err("invalid request_id".into());
+        }
+        if self.text_sha256.len() != 64
+            || !self
+                .text_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("text_sha256 must be 64 lowercase hex characters".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum FloorDecision {
+    Granted {
+        dry_run: bool,
+        request_id: String,
+        session: String,
+        generation: u64,
+        expires_in_secs: u64,
+    },
+    Refused {
+        dry_run: bool,
+        request_id: String,
+        session: String,
+        generation: u64,
+        reason: FloorRefusalReason,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IdempotencyKey {
+    session: SessionName,
+    generation: Generation,
+    credential_fingerprint: String,
+    request_id: String,
+    text_sha256: String,
+    text_len: u64,
+}
+
+#[derive(Debug)]
+struct InFlightSlot {
+    state: parking_lot::Mutex<Option<Option<FloorDecision>>>,
+    cv: parking_lot::Condvar,
+}
+
+#[derive(Debug)]
+struct FloorIdempotencyInner {
+    capacity: usize,
+    order: VecDeque<IdempotencyKey>,
+    entries: HashMap<IdempotencyKey, FloorDecision>,
+    in_flight: HashMap<IdempotencyKey, Arc<InFlightSlot>>,
+}
+
+enum ClaimOutcome {
+    Hit(FloorDecision),
+    Leader(Arc<InFlightSlot>),
+}
+
+/// Bounded FIFO cache for `request_id` idempotency with atomic in-flight
+/// deduplication so concurrent identical requests evaluate and audit at most once.
+#[derive(Debug)]
+pub struct FloorIdempotencyCache {
+    inner: parking_lot::Mutex<FloorIdempotencyInner>,
+}
+
+impl Default for FloorIdempotencyCache {
+    fn default() -> Self {
+        Self::new(MAX_FLOOR_IDEMPOTENCY_ENTRIES)
+    }
+}
+
+impl FloorIdempotencyCache {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            inner: parking_lot::Mutex::new(FloorIdempotencyInner {
+                capacity: cap,
+                order: VecDeque::with_capacity(cap.min(MAX_FLOOR_IDEMPOTENCY_ENTRIES)),
+                entries: HashMap::new(),
+                in_flight: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().entries.is_empty()
+    }
+
+    pub fn get(
+        &self,
+        session: &SessionName,
+        generation: Generation,
+        credential_fingerprint: &str,
+        request_id: &str,
+        text_sha256: &str,
+        text_len: u64,
+    ) -> Option<FloorDecision> {
+        let key = IdempotencyKey {
+            session: session.clone(),
+            generation,
+            credential_fingerprint: credential_fingerprint.to_owned(),
+            request_id: request_id.to_owned(),
+            text_sha256: text_sha256.to_owned(),
+            text_len,
+        };
+        self.inner.lock().entries.get(&key).cloned()
+    }
+
+    fn claim_or_wait(&self, key: &IdempotencyKey) -> ClaimOutcome {
+        loop {
+            let slot = {
+                let mut guard = self.inner.lock();
+                if let Some(decision) = guard.entries.get(key) {
+                    return ClaimOutcome::Hit(decision.clone());
+                }
+                if let Some(existing) = guard.in_flight.get(key) {
+                    Arc::clone(existing)
+                } else {
+                    let slot = Arc::new(InFlightSlot {
+                        state: parking_lot::Mutex::new(None),
+                        cv: parking_lot::Condvar::new(),
+                    });
+                    guard.in_flight.insert(key.clone(), Arc::clone(&slot));
+                    return ClaimOutcome::Leader(slot);
+                }
+            };
+
+            let mut state_guard = slot.state.lock();
+            while state_guard.is_none() {
+                slot.cv.wait(&mut state_guard);
+            }
+            if let Some(Some(decision)) = state_guard.as_ref() {
+                return ClaimOutcome::Hit(decision.clone());
+            }
+            // Leader failed with uncached `audit_unavailable`; loop to re-claim.
+        }
+    }
+
+    fn finish(&self, key: IdempotencyKey, slot: &InFlightSlot, decision: Option<FloorDecision>) {
+        {
+            let mut guard = self.inner.lock();
+            guard.in_flight.remove(&key);
+            if let Some(ref d) = decision {
+                if !guard.entries.contains_key(&key) {
+                    while guard.order.len() >= guard.capacity {
+                        if let Some(oldest) = guard.order.pop_front() {
+                            guard.entries.remove(&oldest);
+                        }
+                    }
+                    guard.order.push_back(key.clone());
+                    guard.entries.insert(key, d.clone());
+                }
+            }
+        }
+        let mut state_guard = slot.state.lock();
+        *state_guard = Some(decision);
+        slot.cv.notify_all();
+    }
+}
+
+/// Read-only snapshot of a session used by [`evaluate_floor`].
+///
+/// By construction this type holds no PTY writer and no input queue.
+#[derive(Clone, Debug)]
+pub struct FloorSessionView {
+    pub session: SessionName,
+    pub generation: Generation,
+    pub alive: bool,
+    pub attached: bool,
+    pub agent_state: AgentState,
+    pub agent_state_age_secs: Option<u64>,
+    pub last_human_input: Option<Instant>,
+    pub draft_pending: bool,
+    pub foreground_is_agent: bool,
+}
+
+/// Evaluate a dry-run floor request with write-ahead audit.
+///
+/// 1. Atomically claim or wait on the idempotency key; if cached, return the
+///    cached decision without re-evaluating or writing audit records.
+/// 2. Write `floor_requested` audit record. If it fails, return
+///    `audit_unavailable` without evaluating any other check or caching.
+/// 3. Evaluate all checks in precedence order, collecting all failing checks.
+/// 4. Write `floor_granted` or `floor_refused` audit record. If it fails,
+///    return `audit_unavailable` instead of the decision (without caching).
+/// 5. Cache and return the decision.
+#[derive(Clone, Copy, Debug)]
+pub struct FloorEvalTiming {
+    pub human_presence_window: Duration,
+    pub grant_ttl: Duration,
+    pub now: Instant,
+}
+
+pub fn evaluate_floor(
+    view: &FloorSessionView,
+    req: &FloorRequest,
+    credential_fingerprint: &str,
+    timing: FloorEvalTiming,
+    audit: &AuditLogger,
+    cache: &FloorIdempotencyCache,
+) -> FloorDecision {
+    let key = IdempotencyKey {
+        session: view.session.clone(),
+        generation: view.generation,
+        credential_fingerprint: credential_fingerprint.to_owned(),
+        request_id: req.request_id.clone(),
+        text_sha256: req.text_sha256.clone(),
+        text_len: req.text_len,
+    };
+
+    let slot = match cache.claim_or_wait(&key) {
+        ClaimOutcome::Hit(cached) => return cached,
+        ClaimOutcome::Leader(slot) => slot,
+    };
+
+    let requested_event = AuditEvent::new(AuditKind::FloorRequested)
+        .session(&view.session, view.generation)
+        .fingerprint(credential_fingerprint)
+        .request_id(&req.request_id)
+        .text_digest(&req.text_sha256, req.text_len)
+        .dry_run(true);
+
+    if audit.record(requested_event).is_err() {
+        cache.finish(key, &slot, None);
+        return FloorDecision::Refused {
+            dry_run: true,
+            request_id: req.request_id.clone(),
+            session: view.session.as_str().to_owned(),
+            generation: view.generation.0,
+            reason: FloorRefusalReason::AuditUnavailable,
+        };
+    }
+
+    let failing = collect_failing_checks(view, timing.human_presence_window, timing.now);
+
+    let (decision, decision_event) = if failing.is_empty() {
+        let decision = FloorDecision::Granted {
+            dry_run: true,
+            request_id: req.request_id.clone(),
+            session: view.session.as_str().to_owned(),
+            generation: view.generation.0,
+            expires_in_secs: timing.grant_ttl.as_secs().max(1),
+        };
+        let event = AuditEvent::new(AuditKind::FloorGranted)
+            .session(&view.session, view.generation)
+            .fingerprint(credential_fingerprint)
+            .request_id(&req.request_id)
+            .text_digest(&req.text_sha256, req.text_len)
+            .decision("granted")
+            .dry_run(true);
+        (decision, event)
+    } else {
+        let primary = failing[0];
+        let reason_strings: Vec<String> = failing.iter().map(|r| r.as_str().to_owned()).collect();
+        let decision = FloorDecision::Refused {
+            dry_run: true,
+            request_id: req.request_id.clone(),
+            session: view.session.as_str().to_owned(),
+            generation: view.generation.0,
+            reason: primary,
+        };
+        let event = AuditEvent::new(AuditKind::FloorRefused)
+            .session(&view.session, view.generation)
+            .fingerprint(credential_fingerprint)
+            .request_id(&req.request_id)
+            .text_digest(&req.text_sha256, req.text_len)
+            .decision("refused")
+            .reasons(reason_strings)
+            .dry_run(true);
+        (decision, event)
+    };
+
+    if audit.record(decision_event).is_err() {
+        cache.finish(key, &slot, None);
+        return FloorDecision::Refused {
+            dry_run: true,
+            request_id: req.request_id.clone(),
+            session: view.session.as_str().to_owned(),
+            generation: view.generation.0,
+            reason: FloorRefusalReason::AuditUnavailable,
+        };
+    }
+
+    cache.finish(key, &slot, Some(decision.clone()));
+    decision
+}
+
+fn collect_failing_checks(
+    view: &FloorSessionView,
+    human_presence_window: Duration,
+    now: Instant,
+) -> Vec<FloorRefusalReason> {
+    let mut failing = Vec::new();
+
+    // Precedence: unknown_state, blocked, not_idle, human_present, draft_pending, foreground_not_agent.
+    match view.agent_state {
+        AgentState::Unknown => failing.push(FloorRefusalReason::UnknownState),
+        AgentState::Blocked => failing.push(FloorRefusalReason::Blocked),
+        AgentState::Idle => {}
+        AgentState::Working | AgentState::Done | AgentState::Error | AgentState::Other => {
+            failing.push(FloorRefusalReason::NotIdle);
+        }
+    }
+
+    let human_present = view.attached
+        && HumanPresenceSnapshot::from_last_input(
+            view.last_human_input,
+            human_presence_window,
+            now,
+        )
+        .present;
+    if human_present {
+        failing.push(FloorRefusalReason::HumanPresent);
+    }
+
+    if view.draft_pending {
+        failing.push(FloorRefusalReason::DraftPending);
+    }
+
+    if !view.alive || !view.foreground_is_agent {
+        failing.push(FloorRefusalReason::ForegroundNotAgent);
+    }
+
+    failing
+}
+
+// ---------------------------------------------------------------------------
+// Per-session automation credential
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationGrant {
+    pub session: SessionName,
+    pub generation: Generation,
+    pub fingerprint: String,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone)]
+struct StoredAutomationToken {
+    hash: [u8; 32],
+    generation: Generation,
+    fingerprint: String,
+    expires_at: Instant,
+}
+
+pub struct MintedAutomationToken {
+    pub plaintext: SecretBytes,
+    pub grant: AutomationGrant,
+}
+
+/// Admin-side store for per-session automation credentials.
+///
+/// Bound to one session and its generation. Cannot be used to attach as a
+/// human or call admin endpoints.
+#[derive(Clone)]
+pub struct AutomationTokenStore {
+    entries: Arc<parking_lot::Mutex<HashMap<SessionName, StoredAutomationToken>>>,
+    ttl: Duration,
+    audit: AuditLogger,
+}
+
+/// Read/floor-side verifier. Has no minting or revocation API.
+#[derive(Clone)]
+pub struct AutomationVerifier {
+    entries: Arc<parking_lot::Mutex<HashMap<SessionName, StoredAutomationToken>>>,
+    audit: AuditLogger,
+}
+
+impl AutomationTokenStore {
+    pub fn new(ttl: Duration, audit: AuditLogger) -> Self {
+        Self {
+            entries: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            ttl,
+            audit,
+        }
+    }
+
+    pub fn verifier(&self) -> AutomationVerifier {
+        AutomationVerifier {
+            entries: Arc::clone(&self.entries),
+            audit: self.audit.clone(),
+        }
+    }
+
+    pub fn mint_for_session(
+        &self,
+        session: SessionName,
+        generation: Generation,
+    ) -> Result<MintedAutomationToken, Error> {
+        if self.ttl.is_zero() {
+            return Err(Error::Other("automation token TTL must be non-zero".into()));
+        }
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).map_err(|e| {
+            Error::Other(format!("OS RNG failed while minting automation token: {e}"))
+        })?;
+
+        let mut encoded = Vec::with_capacity(AUTOMATION_TOKEN_PREFIX.len() + 64);
+        encoded.extend_from_slice(AUTOMATION_TOKEN_PREFIX.as_bytes());
+        for byte in raw {
+            encoded.extend_from_slice(format!("{byte:02x}").as_bytes());
+        }
+        raw.fill(0);
+        compiler_fence(Ordering::SeqCst);
+
+        let hash: [u8; 32] = Sha256::digest(&encoded).into();
+        let fingerprint = hash_fingerprint(&hash);
+        let expires_at = Instant::now() + self.ttl;
+
+        let mut guard = self.entries.lock();
+        self.audit
+            .record(
+                AuditEvent::new(AuditKind::AutomationTokenMinted)
+                    .session(&session, generation)
+                    .fingerprint(fingerprint.clone()),
+            )
+            .map_err(|e| Error::AuditUnavailable(e.to_string()))?;
+
+        guard.insert(
+            session.clone(),
+            StoredAutomationToken {
+                hash,
+                generation,
+                fingerprint: fingerprint.clone(),
+                expires_at,
+            },
+        );
+
+        Ok(MintedAutomationToken {
+            plaintext: SecretBytes::new(encoded),
+            grant: AutomationGrant {
+                session,
+                generation,
+                fingerprint,
+                expires_at,
+            },
+        })
+    }
+
+    pub fn revoke(&self, session: &SessionName) -> Result<(), Error> {
+        let mut guard = self.entries.lock();
+        if let Some(existing) = guard.get(session) {
+            self.audit
+                .record(
+                    AuditEvent::new(AuditKind::AutomationTokenRevoked)
+                        .session(session, existing.generation)
+                        .fingerprint(existing.fingerprint.clone()),
+                )
+                .map_err(|e| Error::AuditUnavailable(e.to_string()))?;
+            guard.remove(session);
+        }
+        Ok(())
+    }
+}
+
+impl AutomationVerifier {
+    pub fn verify(
+        &self,
+        session: &SessionName,
+        current_generation: Generation,
+        alive: bool,
+        presented: &[u8],
+        source: Option<&str>,
+    ) -> Result<AutomationGrant, Error> {
+        if presented.is_empty() || presented.len() > 512 {
+            self.record_failure(session, current_generation, source, "invalid_length");
+            return Err(Error::Unauthorized);
+        }
+        let presented_hash: [u8; 32] = Sha256::digest(presented).into();
+        let now = Instant::now();
+
+        let guard = self.entries.lock();
+        let Some(stored) = guard.get(session) else {
+            self.record_failure(session, current_generation, source, "no_token");
+            return Err(Error::Unauthorized);
+        };
+        let hash_ok = bool::from(stored.hash.ct_eq(&presented_hash));
+        let gen_ok = stored.generation == current_generation;
+        let ttl_ok = now < stored.expires_at;
+
+        if hash_ok && gen_ok && ttl_ok && alive {
+            Ok(AutomationGrant {
+                session: session.clone(),
+                generation: stored.generation,
+                fingerprint: stored.fingerprint.clone(),
+                expires_at: stored.expires_at,
+            })
+        } else {
+            let reason = if !hash_ok {
+                "hash_mismatch"
+            } else if !gen_ok {
+                "generation_mismatch"
+            } else if !ttl_ok {
+                "expired"
+            } else {
+                "session_dead"
+            };
+            drop(guard);
+            self.record_failure(session, current_generation, source, reason);
+            Err(Error::Unauthorized)
+        }
+    }
+
+    fn record_failure(
+        &self,
+        session: &SessionName,
+        generation: Generation,
+        source: Option<&str>,
+        detail: &'static str,
+    ) {
+        let mut event = AuditEvent::new(AuditKind::AutomationAuthFailure)
+            .session(session, generation)
+            .detail(detail);
+        if let Some(src) = source {
+            event = event.source(src);
+        }
+        self.audit.record_best_effort(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::{AuditError, AuditSink};
+    use parking_lot::Mutex;
+
+    #[test]
+    fn draft_rule_matches_shepherd_spec_and_stray_esc_realigns() {
+        let mut draft = DraftTracker::new();
+        assert!(!draft.is_draft_pending());
+
+        // Type without Enter -> draft pending
+        draft.on_human_bytes(b"hello");
+        assert!(draft.is_draft_pending());
+
+        // LF does not clear
+        draft.on_human_bytes(b"\n");
+        assert!(draft.is_draft_pending());
+
+        // Shift+Enter (CSI 13;2 u) does not clear
+        draft.on_human_bytes(b"\x1b[13;2u");
+        assert!(draft.is_draft_pending());
+
+        // Cursor key keeps draft set
+        draft.on_human_bytes(b"\x1b[D");
+        assert!(draft.is_draft_pending());
+
+        // Unmodified CR clears
+        draft.on_human_bytes(b"\r");
+        assert!(!draft.is_draft_pending());
+
+        // Text after last Enter in same chunk keeps it set
+        draft.on_human_bytes(b"foo\rbar");
+        assert!(draft.is_draft_pending());
+
+        // Unmodified CSI 13 u (even split across chunks) clears
+        draft.on_human_bytes(b"\x1b[13");
+        assert!(draft.is_draft_pending());
+        draft.on_human_bytes(b"u");
+        assert!(!draft.is_draft_pending());
+
+        // Stray ESC before CSI 13 u re-aligns and clears draft_pending (F9b)
+        draft.on_human_bytes(b"typed");
+        assert!(draft.is_draft_pending());
+        draft.on_human_bytes(b"\x1b[\x1b[13u");
+        assert!(!draft.is_draft_pending());
+
+        // CR inside bracketed paste does NOT clear
+        draft.on_human_bytes(b"\x1b[200~line1\rline2\x1b[201~");
+        assert!(draft.is_draft_pending());
+
+        // Stray ESC before CSI 201~ re-aligns and exits bracketed paste (F9b)
+        draft.on_human_bytes(b"\x1b[200~abc\x1b[\x1b[201~\r");
+        assert!(!draft.is_draft_pending());
+    }
+
+    #[test]
+    fn floor_request_denies_unknown_fields() {
+        let raw = r#"{"request_id":"r1","text_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text_len":5,"text":"secret"}"#;
+        assert!(serde_json::from_str::<FloorRequest>(raw).is_err());
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingSink {
+        events: Mutex<Vec<AuditEvent>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl AuditSink for RecordingSink {
+        fn write(&self, event: &AuditEvent) -> Result<(), AuditError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(AuditError("forced failure".into()));
+            }
+            self.events.lock().push(event.clone());
+            Ok(())
+        }
+    }
+
+    fn sample_req(id: &str) -> FloorRequest {
+        FloorRequest {
+            request_id: id.to_owned(),
+            text_sha256: "a".repeat(64),
+            text_len: 5,
+        }
+    }
+
+    fn base_view() -> FloorSessionView {
+        FloorSessionView {
+            session: SessionName::parse("s1").unwrap(),
+            generation: Generation(1),
+            alive: true,
+            attached: true,
+            agent_state: AgentState::Idle,
+            agent_state_age_secs: Some(1),
+            last_human_input: None,
+            draft_pending: false,
+            foreground_is_agent: true,
+        }
+    }
+
+    #[test]
+    fn precedence_and_all_failing_checks_in_audit() {
+        let sink = Arc::new(RecordingSink::default());
+        let audit = AuditLogger::with_sink(sink.clone());
+        let cache = FloorIdempotencyCache::default();
+        let now = Instant::now();
+
+        let mut view = base_view();
+        view.agent_state = AgentState::Done;
+        view.last_human_input = Some(now - Duration::from_secs(10));
+        view.draft_pending = true;
+        view.foreground_is_agent = false;
+
+        let decision = evaluate_floor(
+            &view,
+            &sample_req("req-1"),
+            "h:0123456789abcdef",
+            FloorEvalTiming {
+                human_presence_window: DEFAULT_HUMAN_PRESENCE_WINDOW,
+                grant_ttl: DEFAULT_FLOOR_GRANT_TTL,
+                now,
+            },
+            &audit,
+            &cache,
+        );
+        assert!(matches!(
+            decision,
+            FloorDecision::Refused {
+                reason: FloorRefusalReason::NotIdle,
+                ..
+            }
+        ));
+
+        let events = sink.events.lock();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, AuditKind::FloorRequested);
+        assert_eq!(events[1].kind, AuditKind::FloorRefused);
+        assert_eq!(
+            events[1].reasons.as_ref().unwrap(),
+            &vec![
+                "not_idle".to_string(),
+                "human_present".to_string(),
+                "draft_pending".to_string(),
+                "foreground_not_agent".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn dead_session_is_always_refused_never_granted() {
+        let sink = Arc::new(RecordingSink::default());
+        let audit = AuditLogger::with_sink(sink);
+        let cache = FloorIdempotencyCache::default();
+        let mut view = base_view();
+        view.alive = false;
+        let decision = evaluate_floor(
+            &view,
+            &sample_req("dead-1"),
+            "h:1",
+            FloorEvalTiming {
+                human_presence_window: DEFAULT_HUMAN_PRESENCE_WINDOW,
+                grant_ttl: DEFAULT_FLOOR_GRANT_TTL,
+                now: Instant::now(),
+            },
+            &audit,
+            &cache,
+        );
+        assert!(matches!(
+            decision,
+            FloorDecision::Refused {
+                reason: FloorRefusalReason::ForegroundNotAgent,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn idempotency_cache_is_bounded_and_does_not_write_audit_twice() {
+        let sink = Arc::new(RecordingSink::default());
+        let audit = AuditLogger::with_sink(sink.clone());
+        let cache = FloorIdempotencyCache::new(3);
+        let now = Instant::now();
+        let view = base_view();
+
+        let d1 = evaluate_floor(
+            &view,
+            &sample_req("r1"),
+            "h:1",
+            FloorEvalTiming {
+                human_presence_window: DEFAULT_HUMAN_PRESENCE_WINDOW,
+                grant_ttl: DEFAULT_FLOOR_GRANT_TTL,
+                now,
+            },
+            &audit,
+            &cache,
+        );
+        let d2 = evaluate_floor(
+            &view,
+            &sample_req("r1"),
+            "h:1",
+            FloorEvalTiming {
+                human_presence_window: DEFAULT_HUMAN_PRESENCE_WINDOW,
+                grant_ttl: DEFAULT_FLOOR_GRANT_TTL,
+                now,
+            },
+            &audit,
+            &cache,
+        );
+        assert_eq!(d1, d2);
+        assert_eq!(sink.events.lock().len(), 2);
+
+        for id in ["r2", "r3", "r4"] {
+            evaluate_floor(
+                &view,
+                &sample_req(id),
+                "h:1",
+                FloorEvalTiming {
+                    human_presence_window: DEFAULT_HUMAN_PRESENCE_WINDOW,
+                    grant_ttl: DEFAULT_FLOOR_GRANT_TTL,
+                    now,
+                },
+                &audit,
+                &cache,
+            );
+        }
+        assert_eq!(cache.len(), 3);
+        let req1 = sample_req("r1");
+        assert!(cache
+            .get(
+                &view.session,
+                view.generation,
+                "h:1",
+                "r1",
+                &req1.text_sha256,
+                req1.text_len
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn automation_token_mint_and_revoke_fail_closed_on_audit_failure() {
+        let sink = Arc::new(RecordingSink::default());
+        let audit = AuditLogger::with_sink(sink.clone());
+        let store = AutomationTokenStore::new(Duration::from_secs(60), audit);
+        let verifier = store.verifier();
+        let name = SessionName::parse("s1").unwrap();
+
+        // Fail audit on mint -> returns AuditUnavailable, token NOT stored
+        sink.fail.store(true, Ordering::SeqCst);
+        let err = store
+            .mint_for_session(name.clone(), Generation(1))
+            .err()
+            .unwrap();
+        assert!(matches!(err, Error::AuditUnavailable(_)));
+        assert!(verifier
+            .verify(&name, Generation(1), true, b"oab_aut_anything", None)
+            .is_err());
+
+        // Succeed on mint
+        sink.fail.store(false, Ordering::SeqCst);
+        let minted = store.mint_for_session(name.clone(), Generation(1)).unwrap();
+        assert!(verifier
+            .verify(
+                &name,
+                Generation(1),
+                true,
+                minted.plaintext.as_bytes(),
+                None
+            )
+            .is_ok());
+
+        // Dead session fails verification even with a valid token
+        assert!(verifier
+            .verify(
+                &name,
+                Generation(1),
+                false,
+                minted.plaintext.as_bytes(),
+                None
+            )
+            .is_err());
+
+        // Fail audit on revoke -> returns AuditUnavailable, token remains valid
+        sink.fail.store(true, Ordering::SeqCst);
+        let err = store.revoke(&name).unwrap_err();
+        assert!(matches!(err, Error::AuditUnavailable(_)));
+        assert!(verifier
+            .verify(
+                &name,
+                Generation(1),
+                true,
+                minted.plaintext.as_bytes(),
+                None
+            )
+            .is_ok());
+
+        // Succeed on revoke -> token removed
+        sink.fail.store(false, Ordering::SeqCst);
+        store.revoke(&name).unwrap();
+        assert!(verifier
+            .verify(
+                &name,
+                Generation(1),
+                true,
+                minted.plaintext.as_bytes(),
+                None
+            )
+            .is_err());
+    }
+}

@@ -772,13 +772,13 @@ The CLI side is zero steps: on a variant the image's startup hook knows (today
 `kiro-cli`) the `computer` server is already configured and trusted; on any
 other, the URL is already in its environment.
 
-## 10. Shared session and floor control — Shepherd as an outer layer (optional, proposed)
+## 10. Shared session and floor control — Shepherd as an outer layer (optional)
 
-Except for the implemented read-only owner-only sensing surface in §10.1, this
-section is **not** part of the runtime's captured wire contract. The shapes in
-§§1–9 (and §10.1) describe the running runtime; the floor-control arbitration
-and Shepherd automation credential below remain a design proposal, recorded here
-because they change what a client may assume once implemented. It has
+§§10.1–10.2 describe the implemented read-only sensing, per-session automation
+credential, and dry-run floor arbitration surfaces of the running runtime. Live
+PTY injection (`approval_required`, `floor_busy`, and atomic paste+submit) is
+not yet implemented and remains a design proposal, recorded here because it
+changes what a client may assume once enabled. It has
 two halves: proposed runtime behaviour — session-state reporting and
 input-floor arbitration — and the way a client and
 [openab-shepherd](https://github.com/openabdev/openab-shepherd) combine over
@@ -893,7 +893,11 @@ no Shepherd automation credential, and no PTY write path):
   - Matches shepherd's `vte` truncation bounds: sequences with `>= 16`
     `;`-separated params (i.e. `> 13` `;` bytes in `<body>`) or `>= 1023` total
     param+separator bytes (i.e. `<body>` `> 1017` bytes) are discarded as a
-    whole without changing state, as are truncated or malformed sequences.
+    whole without changing state, as are truncated or malformed sequences. Once
+    a 7501 body exceeds the byte bound, the runtime ignores all bytes through
+    the sequence terminator/abort byte; embedded `ESC ] 7501` sequences inside
+    the oversized body do not restart parsing. This is deliberately stricter
+    than Shepherd/vte's generic `ESC` resynchronisation.
   - `<body>` splits on `:` into ASCII `key=value` fields (split at the first
     `=`). `state` is required; unknown keys are ignored; the first occurrence of
     a key wins.
@@ -919,3 +923,137 @@ no Shepherd automation credential, and no PTY write path):
   responses (such as CPR, OSC 4, and XTVERSION) as well as focus and mouse
   reports, those bytes are forwarded and refresh presence. The presence window
   is configured via `[pty].human_presence_window` (default `300s`).
+
+### 10.2 Dry-run floor endpoint, automation credential, and write-ahead audit
+
+**Admin credential endpoints (`POST` / `DELETE /admin/sessions/{session}/automation-token`).**
+Both endpoints require the owner's admin credential (`admin_gate`, checked
+first-line).
+
+- `POST /admin/sessions/{session}/automation-token`:
+  - Mints a 256-bit CSPRNG token (`oab_aut_<64 hex>`), stores only its SHA-256
+    hash bound to `(session, generation)`, writes `automation_token_minted` to
+    the audit log **before** storing or returning the token, and returns `200`:
+    ```json
+    {
+      "token": "oab_aut_...",
+      "session": "work",
+      "generation": 1,
+      "expires_in_secs": 900
+    }
+    ```
+  - `expires_in_secs` reports the configured `[pty].automation_token_ttl`
+    (the original TTL in seconds, not remaining time; default `900s`, minimum
+    `1s`; decoupled from `attach_token_ttl`). Re-minting replaces and
+    invalidates the previous token; `renew`/`restart` (generation bump) and
+    runtime restart invalidate in-memory tokens.
+  - Errors: `admin_gate` failures (`401` on invalid/missing admin credential,
+    `413` on oversized auth header, `429` under source backoff, `503` when the
+    auth gate is busy), `400` on invalid session name, `404` on unknown
+    session, `409` on dead session, `503` if the audit write fails (token is
+    not stored and plaintext is not returned).
+- `DELETE /admin/sessions/{session}/automation-token`:
+  - Writes `automation_token_revoked` to the audit log **before** removing an
+    active token, and is idempotent: returns `204 No Content` even if no token
+    is active or the session is unknown/already gone. Session `kill` also
+    revokes any active automation token.
+  - Errors: `admin_gate` failures (`401`, `413`, `429`, `503`), `400` on
+    invalid session name, `503` if the audit write fails (token remains active
+    until revocation succeeds).
+
+**Automation state endpoint (`GET /sessions/{session}/state`).**
+Requires the per-session automation bearer token (checked before any other work;
+`401` on missing, invalid, wrong-session, wrong-generation, expired token, or
+when the target session is dead (`!alive`) or unknown/absent — whether still
+remembered in the manager or already forgotten). Returns `200` with flattened
+JSON:
+
+```json
+{
+  "session": "work",
+  "generation": 1,
+  "alive": true,
+  "attached": false,
+  "state": "blocked",
+  "kind": "permission",
+  "agent_state_age_secs": 12,
+  "human_present": false,
+  "last_human_input_age_secs": null,
+  "draft_pending": false,
+  "foreground_is_agent": true
+}
+```
+
+`kind` is retained only when `state` is `blocked` (and omitted otherwise);
+`agent_state_age_secs` and `last_human_input_age_secs` are `null` before any
+report or human input.
+
+**Dry-run floor request and decision (`POST /sessions/{session}/floor`).**
+Requires the per-session automation bearer token (checked **before** JSON
+parsing; `401` on auth failure, including when the target session is dead
+(`!alive`) or unknown/absent — whether still remembered or already forgotten)
+and enforces a 4 KiB body limit (`413` if exceeded). The request body is a
+closed JSON object (`deny_unknown_fields`):
+
+```json
+{
+  "request_id": "<1..128 bytes of [A-Za-z0-9_.:-]>",
+  "text_sha256": "<64 lowercase hex>",
+  "text_len": 42
+}
+```
+
+Any unknown field (such as plaintext `"text"`), malformed JSON, or invalid
+`request_id`/`text_sha256` returns `400 Bad Request`. In dry-run mode the
+endpoint never writes to the PTY and returns `200` with either:
+
+- `granted`: `{ "decision": "granted", "dry_run": true, "request_id", "session", "generation", "expires_in_secs" }`
+  (`expires_in_secs` reports the configured `[pty].floor_grant_ttl` — the
+  original TTL in seconds, not remaining time; default `30s`, minimum `1s`,
+  including on cached idempotent replays).
+- `refused`: `{ "decision": "refused", "dry_run": true, "request_id", "session", "generation", "reason" }`.
+
+**Idempotency (`request_id`).** Keyed atomically by
+`(session, generation, credential_fingerprint, request_id, text_sha256, text_len)`
+with in-flight deduplication so concurrent identical requests evaluate and audit
+at most once and return identical responses. Binding `(text_sha256, text_len)`
+into the idempotency key is a deliberate deviation from `#100` (which keyed
+only on `request_id`) so reusing a `request_id` with different payload text
+never returns a stale cached decision. The bounded in-memory cache (256
+entries, FIFO eviction) deliberately **does not cache `audit_unavailable`** so
+callers can retry once the audit sink recovers.
+
+**Reason codes and precedence.** The closed set of refusal reason codes is:
+`audit_unavailable`, `unknown_state`, `blocked`, `not_idle`, `human_present`,
+`draft_pending`, `foreground_not_agent`, `approval_required` (reserved), and
+`floor_busy` (reserved). When multiple checks fail, the response `reason`
+reports the first failing check in that precedence order, and the audit record
+lists all failing checks. Until `done` semantics are settled in §10, only a
+reported `idle` state (via shared OSC 7501 sensing in §10.1) passes `not_idle`.
+HTTP automation routes reject dead (`!alive`) or unknown sessions with `401` at
+auth time; as defense-in-depth, direct `evaluate_floor` calls on a dead
+`FloorSessionView` (`alive == false`) also refuse with `foreground_not_agent`
+and never grant.
+
+**Human presence and draft rule.** `human_present` is `true` iff an attach
+client is connected (`attached == true`) and `last_human_input` is within
+`[pty].human_presence_window` (`age <= window`, default `300s`). Any human
+keystroke byte sets `draft_pending`; only an unmodified CR (`\r`) or unmodified
+`CSI 13 u` (`\x1b[13u`) outside bracketed paste clears it (unless bytes follow
+the last Enter in the same chunk). `DraftTracker` resets `in_bracketed_paste`
+and partial escape state on client disconnect/takeover and re-aligns on stray
+`ESC` bytes. LF (`\n`), modified Enter (such as Shift+Enter), cursor keys,
+timers, and turn advances never clear the draft.
+
+**Foreground check.** The PTY master's foreground process group (`tcgetpgrp`)
+must match the process group of the session's spawned leader (and `alive` must
+be `true`); any mismatch, dead session, or read failure refuses with
+`foreground_not_agent`.
+
+**Write-ahead audit.** Production wires a fallible JSON-lines `stderr` sink
+(`AuditLogger::production_stderr`) independent of `RUST_LOG` filtering. Every
+floor evaluation writes `floor_requested` before evaluating checks and
+`floor_granted` or `floor_refused` before returning the decision. If either
+audit write fails, the response is `audit_unavailable` (uncached). Existing
+lifecycle events remain best-effort so an audit failure never refuses or delays
+operator attach or typing.

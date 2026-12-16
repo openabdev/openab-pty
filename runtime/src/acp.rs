@@ -362,7 +362,7 @@ async fn handle_connection(
     let cred = match stream.peer_cred() {
         Ok(c) => c,
         Err(err) => {
-            broker.audit.record(
+            broker.audit.record_best_effort(
                 AuditEvent::new(AuditKind::AcpPeerRejected)
                     .source(format!("acp:{conn_id}"))
                     .detail(format!("peer_cred_error:{err}")),
@@ -379,7 +379,7 @@ async fn handle_connection(
     // Acquire the agent slot before reading the preamble so a peer cannot
     // bypass `max_agents` (`busy`) by holding half-sent preambles open.
     let Some(slot) = AgentSlot::try_acquire(&broker.active_agents, broker.config.max_agents) else {
-        broker.audit.record(
+        broker.audit.record_best_effort(
             AuditEvent::new(AuditKind::AcpPreambleRejected)
                 .source(format!("acp:{conn_id}"))
                 .detail("busy"),
@@ -400,7 +400,7 @@ async fn handle_connection(
             Ok(Some(line)) => line,
             Ok(None) => return,
             Err(reason) => {
-                broker.audit.record(
+                broker.audit.record_best_effort(
                     AuditEvent::new(AuditKind::AcpPreambleRejected)
                         .source(format!("acp:{conn_id}"))
                         .detail(reason),
@@ -414,7 +414,7 @@ async fn handle_connection(
     let preamble: AcpPreamble = match serde_json::from_str(&line) {
         Ok(p) => p,
         Err(_) => {
-            broker.audit.record(
+            broker.audit.record_best_effort(
                 AuditEvent::new(AuditKind::AcpPreambleRejected)
                     .source(format!("acp:{conn_id}"))
                     .detail("invalid_json"),
@@ -425,7 +425,7 @@ async fn handle_connection(
     };
 
     if preamble.openab_attach != 1 {
-        broker.audit.record(
+        broker.audit.record_best_effort(
             AuditEvent::new(AuditKind::AcpPreambleRejected)
                 .source(format!("acp:{conn_id}"))
                 .detail("unsupported_version"),
@@ -437,7 +437,7 @@ async fn handle_connection(
     let canonical_cwd = match validate_cwd(&preamble.cwd, &broker.config.workspace_root) {
         Ok(p) => p,
         Err(msg) => {
-            broker.audit.record(
+            broker.audit.record_best_effort(
                 AuditEvent::new(AuditKind::AcpPreambleRejected)
                     .source(format!("acp:{conn_id}"))
                     .detail("invalid_cwd"),
@@ -448,7 +448,7 @@ async fn handle_connection(
     };
 
     if let Err(msg) = validate_preamble_env(&preamble.env) {
-        broker.audit.record(
+        broker.audit.record_best_effort(
             AuditEvent::new(AuditKind::AcpPreambleRejected)
                 .source(format!("acp:{conn_id}"))
                 .detail("invalid_env"),
@@ -461,7 +461,7 @@ async fn handle_connection(
     let env = match build_agent_env(utf8_env(), &workspace_str, preamble.env) {
         Ok(env) => env,
         Err(msg) => {
-            broker.audit.record(
+            broker.audit.record_best_effort(
                 AuditEvent::new(AuditKind::AcpPreambleRejected)
                     .source(format!("acp:{conn_id}"))
                     .detail("invalid_env"),
@@ -512,7 +512,7 @@ async fn handle_connection(
         return;
     }
 
-    broker.audit.record(
+    broker.audit.record_best_effort(
         AuditEvent::new(AuditKind::AcpAgentStart)
             .source(format!("acp:{conn_id}"))
             .detail(format!(
@@ -552,7 +552,7 @@ async fn handle_connection(
         Ok(status) => format!("{status}"),
         Err(err) => format!("wait_error:{err}"),
     };
-    broker.audit.record(
+    broker.audit.record_best_effort(
         AuditEvent::new(AuditKind::AcpAgentExit)
             .source(format!("acp:{conn_id}"))
             .detail(format!(
@@ -801,7 +801,7 @@ fn verify_peer_uid(
     audit: &AuditLogger,
 ) -> Result<(), ()> {
     if got_uid != expected_uid {
-        audit.record(
+        audit.record_best_effort(
             AuditEvent::new(AuditKind::AcpPeerRejected)
                 .source(format!("acp:{conn_id}"))
                 .detail(format!(
@@ -860,7 +860,7 @@ mod tests {
             workspace.clone(),
             vec!["/bin/sh".into(), "-c".into(), script],
         );
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
         assert_eq!(
             std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
@@ -946,7 +946,7 @@ mod tests {
             workspace.clone(),
             vec!["/usr/bin/env".into()],
         );
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1050,8 +1050,8 @@ mod tests {
     #[test]
     fn peer_uid_mismatch_is_rejected() {
         let euid = current_euid();
-        assert!(verify_peer_uid(euid, euid, 1, &AuditLogger).is_ok());
-        assert!(verify_peer_uid(euid.saturating_add(1), euid, 1, &AuditLogger).is_err());
+        assert!(verify_peer_uid(euid, euid, 1, &AuditLogger::default()).is_ok());
+        assert!(verify_peer_uid(euid.saturating_add(1), euid, 1, &AuditLogger::default()).is_err());
     }
 
     #[tokio::test]
@@ -1073,7 +1073,7 @@ mod tests {
         );
         cfg.max_agents = 1;
         cfg.preamble_timeout = Duration::from_millis(100);
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1180,7 +1180,7 @@ mod tests {
         );
         cfg.max_agents = 2;
         cfg.preamble_timeout = Duration::from_secs(5);
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1255,7 +1255,7 @@ mod tests {
             workspace.clone(),
             vec!["/bin/sh".into(), "-c".into(), script],
         );
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1330,7 +1330,7 @@ mod tests {
             workspace.clone(),
             vec!["/bin/cat".into()],
         );
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1388,7 +1388,7 @@ mod tests {
             workspace.clone(),
             vec!["/bin/sh".into(), "-c".into(), script],
         );
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1456,7 +1456,7 @@ mod tests {
             vec!["/bin/cat".into()],
         );
         cfg.max_agents = 1;
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1560,7 +1560,7 @@ mod tests {
         let sock_path = sock_dir.join("agent.sock");
 
         let cfg = test_broker_config(sock_path.clone(), workspace.clone(), vec![]);
-        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger));
+        let broker = Arc::new(AcpBroker::new(cfg, AuditLogger::default()));
         let listener = bind_acp_socket(&sock_path).unwrap();
 
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

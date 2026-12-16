@@ -61,7 +61,7 @@ fn test_command() -> &'static str {
 
 impl Harness {
     async fn start(token_ttl: Duration) -> Self {
-        let audit = AuditLogger;
+        let audit = AuditLogger::default();
         let generated = AdminAuthenticator::generate();
         let admin_credential =
             String::from_utf8(generated.plaintext.as_bytes().to_vec()).expect("hex credential");

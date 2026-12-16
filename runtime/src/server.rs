@@ -35,6 +35,10 @@ use crate::admin_auth::{
 use crate::audit::{AuditEvent, AuditKind, AuditLogger};
 use crate::close_code;
 use crate::containment::SecretBytes;
+use crate::floor::{
+    evaluate_floor, AutomationTokenStore, AutomationVerifier, FloorEvalTiming,
+    FloorIdempotencyCache, FloorRequest, DEFAULT_FLOOR_GRANT_TTL, DEFAULT_HUMAN_PRESENCE_WINDOW,
+};
 use crate::session::{
     AttachedConnection, ControlEvent, InputError, OutboundItem, SessionManager, WindowSize,
 };
@@ -478,6 +482,12 @@ pub struct ServerConfig {
     pub admin_session_ttl: Duration,
     /// How `tools/list` exposes attached computers' tools.
     pub tools_list_mode: tools::ToolsListMode,
+    /// Window after human input during which automation sees `human_present`.
+    pub human_presence_window: Duration,
+    /// Short expiry advertised on a dry-run floor grant.
+    pub floor_grant_ttl: Duration,
+    /// Lifetime of a per-session automation credential.
+    pub automation_token_ttl: Duration,
 }
 
 impl Default for ServerConfig {
@@ -492,6 +502,9 @@ impl Default for ServerConfig {
             tools_ping_interval: tools::PING_INTERVAL,
             admin_session_ttl: DEFAULT_ADMIN_SESSION_TTL,
             tools_list_mode: tools::ToolsListMode::default(),
+            human_presence_window: DEFAULT_HUMAN_PRESENCE_WINDOW,
+            floor_grant_ttl: DEFAULT_FLOOR_GRANT_TTL,
+            automation_token_ttl: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -515,6 +528,9 @@ pub struct AppState {
     /// Optional ACP Unix socket broker (#83), exposed for connection-count visibility.
     #[cfg(unix)]
     pub acp: Option<Arc<crate::acp::AcpBroker>>,
+    pub automation_tokens: AutomationTokenStore,
+    pub automation_verifier: AutomationVerifier,
+    pub floor_idempotency: Arc<FloorIdempotencyCache>,
     pub abuse: AbuseMetrics,
     pub upgrades: UpgradeFailureLimiter,
     /// Set once shutdown begins: new attaches and creates are refused so the
@@ -536,6 +552,10 @@ impl AppState {
                 .with_ping_interval(config.tools_ping_interval)
                 .with_list_mode(config.tools_list_mode),
         );
+        let automation_tokens =
+            AutomationTokenStore::new(config.automation_token_ttl, audit.clone());
+        let automation_verifier = automation_tokens.verifier();
+        let floor_idempotency = Arc::new(FloorIdempotencyCache::default());
         Arc::new(Self {
             manager,
             verifier,
@@ -546,6 +566,9 @@ impl AppState {
             tools,
             #[cfg(unix)]
             acp: None,
+            automation_tokens,
+            automation_verifier,
+            floor_idempotency,
             abuse: AbuseMetrics::default(),
             upgrades: UpgradeFailureLimiter::default(),
             draining: AtomicBool::new(false),
@@ -592,11 +615,20 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/admin/sessions/{session}/tools-attach/{computer}",
             delete(admin_tools_revoke_computer),
         )
+        .route(
+            "/admin/sessions/{session}/automation-token",
+            post(admin_automation_mint).delete(admin_automation_revoke),
+        )
         .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES));
     Router::new()
         .route("/pty/{session}", get(attach))
         .route("/tools/attach/{session}", get(tools_attach_legacy))
         .route("/tools/attach/{session}/{computer}", get(tools_attach))
+        .route("/sessions/{session}/state", get(automation_session_state))
+        .route(
+            "/sessions/{session}/floor",
+            post(automation_floor_request).layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES)),
+        )
         .merge(admin)
         .with_state(state)
 }
@@ -738,7 +770,8 @@ fn attach_failure_close_code(error: &Error) -> u16 {
         | Error::Other(_)
         | Error::InvalidSessionName(_)
         | Error::InvalidComputerId(_)
-        | Error::AlreadyExists(_) => close_code::INTERNAL_ERROR,
+        | Error::AlreadyExists(_)
+        | Error::AuditUnavailable(_) => close_code::INTERNAL_ERROR,
     }
 }
 
@@ -844,7 +877,7 @@ async fn serve_attached(
     drop(frames_tx);
     let _ = pump.await;
     let _ = writer.await;
-    state.audit.record(
+    state.audit.record_best_effort(
         AuditEvent::new(AuditKind::Detach)
             .session(&name, generation)
             .source(peer)
@@ -1064,7 +1097,9 @@ fn error_response(error: &Error) -> Response {
         Error::NotFound(_) => (StatusCode::NOT_FOUND, error.to_string()),
         Error::AlreadyExists(_) => (StatusCode::CONFLICT, error.to_string()),
         Error::SessionDead(_) => (StatusCode::CONFLICT, error.to_string()),
-        Error::CapacityExceeded { .. } => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
+        Error::CapacityExceeded { .. } | Error::AuditUnavailable(_) => {
+            (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+        }
         Error::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),
         Error::Config(_) | Error::Io(_) | Error::Other(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1428,6 +1463,7 @@ async fn admin_kill(
         Ok(name) => name,
         Err(error) => return error_response(&error),
     };
+    let _ = state.automation_tokens.revoke(&name);
     match state.manager.kill(&name).await {
         Ok(report) => {
             state.tools.forget_session(&name);
@@ -2188,6 +2224,186 @@ fn spawn_ticker(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
             state.admin_sessions.prune();
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Automation credential & dry-run floor endpoints
+// ---------------------------------------------------------------------------
+
+async fn admin_automation_mint(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
+    }
+    let name = match SessionName::parse(&session) {
+        Ok(name) => name,
+        Err(error) => return error_response(&error),
+    };
+    let Some(sess) = state.manager.get(&name) else {
+        return error_response(&Error::NotFound(name));
+    };
+    if !sess.is_alive() {
+        return error_response(&Error::SessionDead(name));
+    }
+    let generation = sess.generation();
+    let minted = match state
+        .automation_tokens
+        .mint_for_session(name.clone(), generation)
+    {
+        Ok(minted) => minted,
+        Err(error) => return error_response(&error),
+    };
+    let expires_in_secs = state.config.automation_token_ttl.as_secs();
+    let token_str = std::str::from_utf8(minted.plaintext.as_bytes()).unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "token": token_str,
+            "session": name.as_str(),
+            "generation": generation.0,
+            "expires_in_secs": expires_in_secs,
+        })),
+    )
+        .into_response()
+}
+
+async fn admin_automation_revoke(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(failure) = admin_gate(&state, &headers, &peer) {
+        return admin_failure_response(failure);
+    }
+    let name = match SessionName::parse(&session) {
+        Ok(name) => name,
+        Err(error) => return error_response(&error),
+    };
+    if let Err(error) = state.automation_tokens.revoke(&name) {
+        return error_response(&error);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn authorize_automation(
+    state: &AppState,
+    session: &str,
+    headers: &HeaderMap,
+    peer: &SocketAddr,
+) -> Result<(Arc<crate::session::Session>, crate::floor::AutomationGrant), Box<Response>> {
+    let name = SessionName::parse(session).map_err(|e| Box::new(error_response(&e)))?;
+    let source = peer.ip().to_string();
+    let Some(token) = bearer_token(headers) else {
+        return Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response(),
+        ));
+    };
+    let Some(sess) = state.manager.get(&name) else {
+        let _ = state.automation_verifier.verify(
+            &name,
+            crate::Generation(0),
+            false,
+            token.as_bytes(),
+            Some(&source),
+        );
+        return Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response(),
+        ));
+    };
+    let grant = state
+        .automation_verifier
+        .verify(
+            &name,
+            sess.generation(),
+            sess.is_alive(),
+            token.as_bytes(),
+            Some(&source),
+        )
+        .map_err(|_| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            )
+                .into_response()
+        })?;
+    Ok((sess, grant))
+}
+
+async fn automation_session_state(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (sess, _grant) = match authorize_automation(&state, &session, &headers, &peer) {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
+    };
+    let snapshot = sess.state_snapshot(state.config.human_presence_window);
+    (StatusCode::OK, Json(snapshot)).into_response()
+}
+
+async fn automation_floor_request(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(Peer(peer)): ConnectInfo<Peer>,
+    Path(session): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let (sess, grant) = match authorize_automation(&state, &session, &headers, &peer) {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
+    };
+    let req: FloorRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid json: {err}") })),
+            )
+                .into_response()
+        }
+    };
+    if let Err(msg) = req.validate() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response();
+    }
+    let view = sess.floor_view();
+    let timing = FloorEvalTiming {
+        human_presence_window: state.config.human_presence_window,
+        grant_ttl: state.config.floor_grant_ttl,
+        now: Instant::now(),
+    };
+    let fingerprint = grant.fingerprint;
+    let audit = state.audit.clone();
+    let cache = Arc::clone(&state.floor_idempotency);
+    let decision = match tokio::task::spawn_blocking(move || {
+        evaluate_floor(&view, &req, &fingerprint, timing, &audit, &cache)
+    })
+    .await
+    {
+        Ok(decision) => decision,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("floor evaluation failed: {err}") })),
+            )
+                .into_response()
+        }
+    };
+    (StatusCode::OK, Json(decision)).into_response()
 }
 
 #[cfg(test)]

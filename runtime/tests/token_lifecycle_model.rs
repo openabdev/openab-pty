@@ -10,6 +10,7 @@
 
 use openab_pty::audit::AuditLogger;
 use openab_pty::containment::SecretBytes;
+use openab_pty::floor::AutomationTokenStore;
 use openab_pty::token::TokenStore;
 use openab_pty::tools::ToolsHub;
 use openab_pty::{close_code, ComputerId, Error, Generation, SessionName};
@@ -838,7 +839,7 @@ fn state_model_tools_hub_invariants_and_issue_127_semantics() {
 
 #[test]
 fn replay_token_store_generation_and_expiry_invariants() {
-    let store = TokenStore::new(Duration::from_millis(250), AuditLogger);
+    let store = TokenStore::new(Duration::from_millis(250), AuditLogger::default());
     let verifier = store.attach_verifier();
     let s1 = SessionName::parse("sess-1").unwrap();
 
@@ -886,7 +887,7 @@ fn replay_token_store_generation_and_expiry_invariants() {
 #[tokio::test]
 async fn replay_tools_hub_multislot_cap_and_issue_127_traces() {
     let max_ttl = Duration::from_secs(24 * 60 * 60);
-    let hub = Arc::new(ToolsHub::new(max_ttl, AuditLogger));
+    let hub = Arc::new(ToolsHub::new(max_ttl, AuditLogger::default()));
     let addr = start_mini_hub(hub.clone()).await;
 
     let s1 = SessionName::parse("sess-1").unwrap();
@@ -986,4 +987,62 @@ async fn replay_tools_hub_multislot_cap_and_issue_127_traces() {
         close_code::TOOLS_REVOKED,
         "#127 confirmed: rotation during post-verify window closes with TOOLS_REVOKED"
     );
+}
+
+#[test]
+fn replay_automation_token_store_generation_rotation_and_expiry_invariants() {
+    let store = AutomationTokenStore::new(Duration::from_millis(250), AuditLogger::default());
+    let verifier = store.verifier();
+    let s1 = SessionName::parse("sess-1").unwrap();
+
+    // Mint gen 1 -> reusable verify succeeds while alive.
+    let m1 = store.mint_for_session(s1.clone(), Generation(1)).unwrap();
+    let raw1 = m1.plaintext.as_bytes().to_vec();
+    let g1 = verifier
+        .verify(&s1, Generation(1), true, &raw1, Some("test"))
+        .expect("gen 1 validates");
+    assert_eq!(g1.generation, Generation(1));
+
+    // Dead session fails verification even with a valid gen-1 token.
+    assert!(matches!(
+        verifier.verify(&s1, Generation(1), false, &raw1, Some("test")),
+        Err(Error::Unauthorized)
+    ));
+
+    // Re-minting on the same generation rotates and invalidates the previous token.
+    let m1_rot = store.mint_for_session(s1.clone(), Generation(1)).unwrap();
+    let raw1_rot = m1_rot.plaintext.as_bytes().to_vec();
+    assert!(matches!(
+        verifier.verify(&s1, Generation(1), true, &raw1, Some("test")),
+        Err(Error::Unauthorized)
+    ));
+    assert!(verifier
+        .verify(&s1, Generation(1), true, &raw1_rot, Some("test"))
+        .is_ok());
+
+    // Revoke + generation bump invalidates rotated gen-1 token.
+    store.revoke(&s1).unwrap();
+    assert!(matches!(
+        verifier.verify(&s1, Generation(1), true, &raw1_rot, Some("test")),
+        Err(Error::Unauthorized)
+    ));
+
+    let m2 = store.mint_for_session(s1.clone(), Generation(2)).unwrap();
+    let raw2 = m2.plaintext.as_bytes().to_vec();
+    assert!(matches!(
+        verifier.verify(&s1, Generation(2), true, &raw1_rot, Some("test")),
+        Err(Error::Unauthorized)
+    ));
+
+    // Once expired, token never validates at verify(), and re-minting gen 3 does not revive raw2.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(matches!(
+        verifier.verify(&s1, Generation(2), true, &raw2, Some("test")),
+        Err(Error::Unauthorized)
+    ));
+    let _m3 = store.mint_for_session(s1.clone(), Generation(3)).unwrap();
+    assert!(matches!(
+        verifier.verify(&s1, Generation(2), true, &raw2, Some("test")),
+        Err(Error::Unauthorized)
+    ));
 }

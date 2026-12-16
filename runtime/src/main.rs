@@ -214,7 +214,7 @@ async fn run(
     startup_hook: Option<PathBuf>,
     stale_config_days: Option<u64>,
 ) -> Result<()> {
-    let audit = AuditLogger;
+    let audit = AuditLogger::production_stderr();
 
     // (3) Kill domain. Reaping first (best effort, never fail-closed), then the
     // operator-actionable log line. Tier 2 is not implemented, so an operator
@@ -287,6 +287,9 @@ async fn run(
         tools_ping_interval: openab_pty::tools::PING_INTERVAL,
         admin_session_ttl: projection.admin_session_ttl,
         tools_list_mode: projection.tools_list_mode,
+        human_presence_window: projection.human_presence_window,
+        floor_grant_ttl: projection.floor_grant_ttl,
+        automation_token_ttl: projection.automation_token_ttl,
     };
     let tools_listen = projection.tools_listen.clone();
     let acp_socket = projection.acp_socket.clone();

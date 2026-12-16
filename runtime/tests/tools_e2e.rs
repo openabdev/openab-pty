@@ -92,7 +92,7 @@ impl Harness {
         tools_ping_interval: Duration,
         tools_list_mode: openab_pty::tools::ToolsListMode,
     ) -> Self {
-        let audit = AuditLogger;
+        let audit = AuditLogger::default();
         let generated = AdminAuthenticator::generate();
         let admin_credential =
             String::from_utf8(generated.plaintext.as_bytes().to_vec()).expect("hex credential");
@@ -153,6 +153,7 @@ tools_attach_ttl = "1h"
                 tools_ping_interval,
                 admin_session_ttl: parsed.admin_session_ttl,
                 tools_list_mode,
+                ..ServerConfig::default()
             },
         );
         let tools = state.tools.clone();

@@ -28,6 +28,7 @@ pub mod audit;
 pub mod capproxy;
 pub mod config;
 pub mod containment;
+pub mod floor;
 pub mod hook;
 pub mod killdomain;
 pub mod osc7501;
@@ -120,7 +121,7 @@ impl fmt::Display for ComputerId {
 /// Monotonically increasing per-session fence. Bumped by renew, kill, and
 /// restart-in-place; every outstanding attach token for the session becomes
 /// invalid the moment it changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Generation(pub u64);
 
 impl fmt::Display for Generation {
@@ -179,6 +180,7 @@ pub enum Error {
     Unauthorized,
     /// The child is gone; the caller should offer restart-in-place.
     SessionDead(SessionName),
+    AuditUnavailable(String),
     Config(String),
     Io(std::io::Error),
     Other(String),
@@ -203,6 +205,7 @@ impl fmt::Display for Error {
             }
             Self::Unauthorized => write!(f, "unauthorized"),
             Self::SessionDead(n) => write!(f, "session {n} is dead; restart-in-place required"),
+            Self::AuditUnavailable(m) => write!(f, "audit unavailable: {m}"),
             Self::Config(m) => write!(f, "config error: {m}"),
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::Other(m) => f.write_str(m),

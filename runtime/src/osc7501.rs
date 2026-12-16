@@ -9,8 +9,8 @@
 //!   - `ESC` = `0x1b`, `]` = `0x5d`, `;` = `0x3b`.
 //!   - `<terminator>` is either `BEL` (`0x07`) or `ST` (`ESC \`, i.e. `0x1b 0x5c`).
 //!   - `CAN` (`0x18`) and `SUB` (`0x1a`) abort an in-progress sequence.
-//!   - Any other `ESC` inside the body (not followed by `\`) aborts the
-//!     in-progress sequence as truncated; if followed by `]`, a new OSC
+//!   - Any other `ESC` inside a non-oversized body (not followed by `\`) aborts
+//!     the in-progress sequence as truncated; if followed by `]`, a new OSC
 //!     sequence begins immediately.
 //!   - An `ESC` inside the `7501;` prefix (`OscPrefix`) aborts the prefix by
 //!     transitioning to `IgnoreOscEsc`, which terminates on `\` (`ST`),
@@ -22,7 +22,11 @@
 //!   - Total `;`-separated `vte` params must be `< 16`, so `body` may contain at
 //!     most [`MAX_BODY_SEMICOLONS`] (13) `;` bytes.
 //!   - Any sequence reaching either bound is discarded as a whole when its
-//!     terminator arrives.
+//!     terminator arrives. Once a 7501 body exceeds the byte bound, the runtime
+//!     ignores all bytes through the sequence terminator/abort byte; embedded
+//!     `ESC ] 7501` sequences inside the oversized body do not restart parsing.
+//!     This is deliberately stricter than Shepherd/vte's generic `ESC`
+//!     resynchronisation.
 //! - Body fields: split on `:` into `key=value` fields, splitting each field at
 //!   its first `=`.
 //!   - Fields containing non-ASCII bytes or no `=` are ignored.
@@ -169,6 +173,8 @@ enum ParseState {
     BodyEsc,
     IgnoreOsc,
     IgnoreOscEsc,
+    DiscardOversized,
+    DiscardOversizedEsc,
 }
 
 /// Streaming OSC 7501 parser.
@@ -309,9 +315,9 @@ impl Osc7501Parser {
                         self.body[self.body_len] = b;
                         self.body_len += 1;
                     } else {
-                        // Body exceeded MAX_BODY_BYTES: discard the sequence as a whole.
+                        // Body exceeded MAX_BODY_BYTES: discard the sequence to its terminator.
                         self.body_len = 0;
-                        self.state = ParseState::IgnoreOsc;
+                        self.state = ParseState::DiscardOversized;
                     }
                     None
                 }
@@ -354,6 +360,22 @@ impl Osc7501Parser {
                     b']' => self.state = ParseState::OscPrefix { matched: 0 },
                     ESC => self.state = ParseState::Esc,
                     _ => self.state = ParseState::Ground,
+                }
+                None
+            }
+            ParseState::DiscardOversized => {
+                match byte {
+                    BEL | CAN | SUB => self.state = ParseState::Ground,
+                    ESC => self.state = ParseState::DiscardOversizedEsc,
+                    _ => {}
+                }
+                None
+            }
+            ParseState::DiscardOversizedEsc => {
+                match byte {
+                    b'\\' | BEL | CAN | SUB => self.state = ParseState::Ground,
+                    ESC => {}
+                    _ => self.state = ParseState::DiscardOversized,
                 }
                 None
             }
@@ -638,5 +660,31 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].state, AgentState::Idle);
         assert_eq!(events[0].kind, None);
+    }
+
+    #[test]
+    fn oversized_osc_with_embedded_7501_ignores_to_terminator() {
+        let mut parser = Osc7501Parser::new();
+        let t0 = Instant::now();
+        parser.process_at(b"\x1b]7501;state=idle\x07", t0);
+
+        // Body > MAX_BODY_BYTES (14 + 1004 = 1018 > 1017), containing embedded
+        // ESC]7501;state=done\x07 before the terminator: must stay in IgnoreOsc until
+        // BEL/ST and must NOT emit `done`.
+        let mut bel_stream = Vec::from(&b"\x1b]7501;state=working:"[..]);
+        bel_stream.extend(std::iter::repeat_n(b'x', 1004));
+        bel_stream.extend_from_slice(b"\x1b]7501;state=done\x07");
+        let events = parser.process_with_events(&bel_stream, t0 + Duration::from_secs(1));
+        assert!(events.is_empty());
+        assert_eq!(parser.current().unwrap().state, AgentState::Idle);
+
+        // Same with ST-terminated embedded sequence, followed by a valid sequence.
+        let mut st_stream = Vec::from(&b"\x1b]7501;state=working:"[..]);
+        st_stream.extend(std::iter::repeat_n(b'x', 1004));
+        st_stream.extend_from_slice(b"\x1b]7501;state=done\x1b\\");
+        st_stream.extend_from_slice(b"\x1b]7501;state=working\x07");
+        let events = parser.process_with_events(&st_stream, t0 + Duration::from_secs(2));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, AgentState::Working);
     }
 }

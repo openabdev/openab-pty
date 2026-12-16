@@ -330,7 +330,7 @@ struct LiveHarness {
 
 impl LiveHarness {
     async fn start(scrollback_replay: bool, presence_window_secs: u64) -> Self {
-        let audit = AuditLogger;
+        let audit = AuditLogger::default();
         let generated = AdminAuthenticator::generate();
         let admin_credential =
             String::from_utf8(generated.plaintext.as_bytes().to_vec()).expect("hex credential");
