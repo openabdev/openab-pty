@@ -31,6 +31,8 @@ struct FixtureEntry {
     path: String,
     cli_name: String,
     cli_version: String,
+    gaps: u64,
+    raw_bytes: usize,
     final_state: String,
     final_kind: Option<String>,
 }
@@ -122,9 +124,16 @@ fn fixtures_have_cli_metadata_and_expected_final_states() {
     for entry in &manifest.fixtures {
         assert!(!entry.cli_name.is_empty());
         assert!(!entry.cli_version.is_empty());
+        assert_eq!(entry.gaps, 0, "fixture {} must have gaps=0", entry.path);
         let raw = std::fs::read(fixtures_dir().join(&entry.path))
             .unwrap_or_else(|e| panic!("missing fixture {}: {e}", entry.path));
         assert!(!raw.is_empty(), "empty fixture {}", entry.path);
+        assert_eq!(
+            raw.len(),
+            entry.raw_bytes,
+            "fixture {} byte count mismatch",
+            entry.path
+        );
         let mut parser = Osc7501Parser::new();
         let events = parser.process_with_events(&raw, now);
         assert!(
@@ -513,7 +522,25 @@ async fn e2e_output_passthrough_replay_and_restart_in_place() {
     assert_eq!(st, 200);
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["state"], "unknown");
+    assert!(v.get("kind").is_none(), "kind must be omitted when None");
     assert!(v["state_age_ms"].is_null());
+
+    // Contract check for GET /admin/sessions list entry (§3).
+    let (st_list, list_body) = h.admin("GET", "/admin/sessions", None).await;
+    assert_eq!(st_list, 200);
+    let list_json: serde_json::Value = serde_json::from_str(&list_body).unwrap();
+    let entry = list_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "tap")
+        .expect("tap session in list");
+    assert_eq!(entry["agent_state"]["state"], "unknown");
+    assert!(entry["agent_state"].get("kind").is_none());
+    assert!(entry["agent_state"]["state_age_ms"].is_null());
+    assert_eq!(entry["human_presence"]["present"], false);
+    assert!(entry["human_presence"]["last_input_age_ms"].is_null());
+    assert_eq!(entry["human_presence"]["window_secs"], 300);
 
     let mut ws1 = h.attach_ws("tap", &tok1, "").await;
     ws1.send(tungstenite::Message::Binary(
@@ -665,6 +692,9 @@ async fn adversary_state_requires_owner_credential_and_is_unreachable_from_shell
 
     let (st, _) = LiveHarness::http(h.addr, "GET", "/admin/sessions/adv/state", None, None).await;
     assert_eq!(st, 401);
+    // LiveHarness arms a 1ms/2ms/4ms per-source backoff on each 401; wait it out
+    // so fast loopback probes exercise auth rejection rather than 429 throttling.
+    tokio::time::sleep(Duration::from_millis(15)).await;
     let (st, _) = LiveHarness::http(
         h.addr,
         "GET",
@@ -674,6 +704,7 @@ async fn adversary_state_requires_owner_credential_and_is_unreachable_from_shell
     )
     .await;
     assert_eq!(st, 401);
+    tokio::time::sleep(Duration::from_millis(15)).await;
     let (st, _) = LiveHarness::http(
         h.addr,
         "GET",
@@ -683,6 +714,7 @@ async fn adversary_state_requires_owner_credential_and_is_unreachable_from_shell
     )
     .await;
     assert_eq!(st, 401);
+    tokio::time::sleep(Duration::from_millis(15)).await;
 
     let (st, _) = h
         .admin("POST", "/admin/sessions/adv/state", Some("{}"))

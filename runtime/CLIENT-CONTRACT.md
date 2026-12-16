@@ -109,7 +109,9 @@ active (unexpired) admin sessions:
   "sessions": [
     { "name": "laptop", "generation": 1, "alive": true, "attached": false,
       "bytes_written": 28, "tier": "tier1-best-effort-process-group",
-      "teardown_best_effort": true, "absolute_ttl_best_effort": true }
+      "teardown_best_effort": true, "absolute_ttl_best_effort": true,
+      "agent_state": { "state": "unknown", "state_age_ms": null },
+      "human_presence": { "present": false, "last_input_age_ms": null, "window_secs": 300 } }
   ],
   "draining": false,
   "kill_domain": { "tier": "tier1-best-effort-process-group",
@@ -130,6 +132,11 @@ active (unexpired) admin sessions:
 default kill domain (Tier 1). **Surface that honestly** — the ADR requires
 best-effort semantics be labelled wherever they appear, and a client that implies
 a hard guarantee is misreporting.
+
+In `agent_state`, `kind` is omitted when absent (and only emitted when `state`
+is `"blocked"` with a `kind`); `state_age_ms` and
+`human_presence.last_input_age_ms` serialize as `null` before any report or
+human input is observed (see §10.1).
 
 ### `POST /admin/sessions` — body `{"name":"laptop"}`
 
@@ -767,9 +774,11 @@ other, the URL is already in its environment.
 
 ## 10. Shared session and floor control — Shepherd as an outer layer (optional, proposed)
 
-This section is **not** part of the runtime's captured wire contract. The
-shapes in §§1–9 were captured from the running runtime; this one is a design
-proposal, recorded here because it changes what a client may assume. It has
+Except for the implemented read-only owner-only sensing surface in §10.1, this
+section is **not** part of the runtime's captured wire contract. The shapes in
+§§1–9 (and §10.1) describe the running runtime; the floor-control arbitration
+and Shepherd automation credential below remain a design proposal, recorded here
+because they change what a client may assume once implemented. It has
 two halves: proposed runtime behaviour — session-state reporting and
 input-floor arbitration — and the way a client and
 [openab-shepherd](https://github.com/openabdev/openab-shepherd) combine over
@@ -837,10 +846,10 @@ the stream itself; the audit record is where its provenance lives.
 
 **What the client stores.** §1's two values, plus — only in a client that
 implements this section — the Shepherd bearer <redacted>, in the Keychain with
-the same handling as the admin credential. Three credentials, none shared:
-the admin credential (§1), attach tokens (§4), and the Shepherd automation
-credential, which the runtime accepts only for state reads and floor
-requests and which confers no admin or attach rights.
+the same handling as the admin credential. When floor control is implemented, there will be three credentials, none
+shared: the admin credential (§1), attach tokens (§4), and the proposed Shepherd
+automation credential (not yet implemented; until floor control lands, state
+reads in §10.1 require the owner's admin credential per #99 §5).
 
 **Conformance.** This section is optional in full. A runtime that does not
 implement it is described completely by §§1–9; a client that implements
@@ -849,10 +858,11 @@ client is unchanged.
 
 ### 10.1 Read-only session state and human presence (`GET /admin/sessions/{session}/state`)
 
-Implemented as the read-only sensing slice of §10 (no floor grant or PTY write path):
+Implemented as the read-only, owner-only sensing slice (#99 §5; no floor grant,
+no Shepherd automation credential, and no PTY write path):
 
 - **Owner-only, read-only:** `GET /admin/sessions/{session}/state` requires the
-  admin credential (`admin_gate`) and returns `200` with JSON:
+  owner's admin credential (`admin_gate`) and returns `200` with JSON:
   ```json
   {
     "session": "work",
@@ -869,25 +879,40 @@ Implemented as the read-only sensing slice of §10 (no floor grant or PTY write 
     }
   }
   ```
-  It is never exposed on the loopback tools listener (`/mcp`) or to the
-  session's own shell.
+  `kind` is omitted when absent; `state_age_ms` and
+  `human_presence.last_input_age_ms` are `null` before any report or human
+  input. Error responses: `401` on missing/invalid/non-admin credential (or
+  `429` when source backoff is active), `404` on unknown session, and `405` on
+  non-`GET`/`HEAD` methods. It is never exposed on the loopback tools listener
+  (`/mcp`) or to the session's own shell.
 - **OSC 7501 grammar** (pinned to `openabdev/openab-shepherd` commit
   `19a5370cc86181fb14789fe22bd5151b7b405832`, `docs/adr/native-core.md#L118-L135`):
   - `ESC ] 7501 ; <body>` terminated by `BEL` (`0x07`) or `ST` (`ESC \`).
-  - `<body>` is at most 1024 bytes; oversized, truncated, or malformed sequences
-    are discarded without changing state.
+  - Matches shepherd's `vte` truncation bounds: sequences with `>= 16`
+    `;`-separated params (i.e. `> 13` `;` bytes in `<body>`) or `>= 1023` total
+    param+separator bytes (i.e. `<body>` `> 1017` bytes) are discarded as a
+    whole without changing state, as are truncated or malformed sequences.
   - `<body>` splits on `:` into ASCII `key=value` fields (split at the first
     `=`). `state` is required; unknown keys are ignored; the first occurrence of
     a key wins.
-  - Valid words (`state` and `kind`) are 1–32 bytes of `[a-z0-9_-]`.
+  - Valid words (`state` and `kind`) are 1–32 bytes of `[a-z0-9_-]`. `kind` (when
+    present) is validated for *every* state — an invalid `kind` discards the
+    entire report.
   - Reported states: `idle`, `working`, `done`, `blocked`, `error`, `other`
     (for any other well-formed `state` word), or `unknown` (before any valid
     report or after `restart_in_place`).
-  - `kind` is retained only for `blocked` when it is one of `permission`,
-    `question`, `auth`, or `other`, and dropped otherwise.
+  - `kind` is retained only when `state` is `blocked`, mapping `permission`,
+    `question`, `auth`, `other`, or any other valid `kind` word to `other`
+    (omitted when no `kind` was sent or for any non-`blocked` state).
+  - **Untrusted self-report:** `state` and `kind` come from the child PTY
+    stream and are untrusted self-reports; consumers MUST NOT auto-kill,
+    takeover, or make privileged decisions based on reported state alone.
   - Capability queries (`7501;?`) pass through unchanged and are not answered by
-    the runtime.
+    the runtime (deliberate deviation from shepherd ADR L125 per #99 §6).
 - **Human presence:** updated only by non-filtered keystroke bytes on the attach
-  input stream (not by WebSocket pongs or stripped capability replies). The
-  presence window is configured via `[pty].human_presence_window` (default
-  `300s`).
+  input stream (not by WebSocket pongs, and not by stripped capability replies
+  **when `filter_terminal_responses = true`**). When
+  `filter_terminal_responses = false`, or for deliberately unstripped terminal
+  responses (such as CPR, OSC 4, and XTVERSION) as well as focus and mouse
+  reports, those bytes are forwarded and refresh presence. The presence window
+  is configured via `[pty].human_presence_window` (default `300s`).

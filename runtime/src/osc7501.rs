@@ -12,8 +12,16 @@
 //!   - Any other `ESC` inside the body (not followed by `\`) aborts the
 //!     in-progress sequence as truncated; if followed by `]`, a new OSC
 //!     sequence begins immediately.
-//! - Body length: at most [`MAX_BODY_BYTES`] (1024) bytes. A body exceeding 1024
-//!   bytes is discarded as a whole when its terminator arrives.
+//!   - An `ESC` inside the `7501;` prefix (`OscPrefix`) intentionally fails
+//!     closed by transitioning to `IgnoreOscEsc` (ignoring until terminator)
+//!     rather than restarting a fresh OSC sequence.
+//! - Truncation bounds (matching `vte` in shepherd `19a5370`):
+//!   - Total `vte` param + `;` separator bytes (`"7501;"` + body) must be `< 1023`,
+//!     so `body` is at most [`MAX_BODY_BYTES`] (1017) bytes.
+//!   - Total `;`-separated `vte` params must be `< 16`, so `body` may contain at
+//!     most [`MAX_BODY_SEMICOLONS`] (13) `;` bytes.
+//!   - Any sequence reaching either bound is discarded as a whole when its
+//!     terminator arrives.
 //! - Body fields: split on `:` into `key=value` fields, splitting each field at
 //!   its first `=`.
 //!   - Fields containing non-ASCII bytes or no `=` are ignored.
@@ -21,20 +29,30 @@
 //!   - The first occurrence of a key wins.
 //!   - `state` is required; without it (e.g. capability query `7501;?`), the
 //!     report is discarded.
-//!   - `state` and `kind` (when present) must be valid words: 1 to
-//!     [`MAX_WORD_BYTES`] (32) bytes of `[a-z0-9_-]`. Otherwise the report is
-//!     discarded.
+//!   - `state` and `kind` (when present, for *any* state) must be valid words:
+//!     1 to [`MAX_WORD_BYTES`] (32) bytes of `[a-z0-9_-]`. Otherwise the entire
+//!     report is discarded.
 //! - States: `idle`, `working`, `done`, `blocked`, `error`. Any other
 //!   well-formed `state` word is reported as [`AgentState::Other`]. Before any
 //!   valid report is received, the state is [`AgentState::Unknown`].
-//! - `kind`: kept only when `state` is `blocked` and `kind` is one of
-//!   `permission`, `question`, `auth`, or `other`. Dropped for all other states.
+//! - `kind`: kept only when `state` is `blocked` (`permission`, `question`,
+//!   `auth`, `other`, or any other valid `kind` word mapped to
+//!   [`BlockedKind::Other`]). Dropped for all other states.
 
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
-/// Maximum accepted OSC 7501 body length in bytes (excluding `7501;` and terminator).
-pub const MAX_BODY_BYTES: usize = 1024;
+/// Shepherd `vte` OSC parameter count ceiling (total `;`-separated params).
+const VTE_PARAM_LIMIT: usize = 16;
+
+/// Shepherd `vte` OSC param+separator byte ceiling (`sum(param_lens) + seps < 1023`).
+const VTE_TOTAL_LIMIT: usize = 1023;
+
+/// Maximum accepted `;` bytes inside the OSC 7501 body (`7501;` accounts for 2 params).
+pub const MAX_BODY_SEMICOLONS: usize = VTE_PARAM_LIMIT - 3; // 13
+
+/// Maximum accepted OSC 7501 body length in bytes (`1023 - b"7501;".len() - 1`).
+pub const MAX_BODY_BYTES: usize = VTE_TOTAL_LIMIT - OSC_PREFIX.len() - 1; // 1017
 
 /// Maximum length of a `state` or `kind` word in bytes.
 pub const MAX_WORD_BYTES: usize = 32;
@@ -83,13 +101,12 @@ pub enum BlockedKind {
 }
 
 impl BlockedKind {
-    fn from_word(word: &[u8]) -> Option<Self> {
+    fn from_word(word: &[u8]) -> Self {
         match word {
-            b"permission" => Some(Self::Permission),
-            b"question" => Some(Self::Question),
-            b"auth" => Some(Self::Auth),
-            b"other" => Some(Self::Other),
-            _ => None,
+            b"permission" => Self::Permission,
+            b"question" => Self::Question,
+            b"auth" => Self::Auth,
+            _ => Self::Other,
         }
     }
 }
@@ -252,6 +269,7 @@ impl Osc7501Parser {
                         self.state = ParseState::Ground;
                     }
                     ESC => {
+                        // Fail-closed: discard until terminator rather than restarting OSC.
                         self.state = ParseState::IgnoreOscEsc;
                     }
                     b if b == OSC_PREFIX[matched] => {
@@ -342,7 +360,11 @@ impl Osc7501Parser {
     fn finish_body(&mut self, now: Instant) -> Option<ReportedState> {
         let len = self.body_len;
         self.body_len = 0;
-        let (state, kind) = parse_body(&self.body[..len])?;
+        let body = &self.body[..len];
+        if body.iter().filter(|&&b| b == b';').count() > MAX_BODY_SEMICOLONS {
+            return None;
+        }
+        let (state, kind) = parse_body(body)?;
         let report = ReportedState {
             state,
             kind,
@@ -394,7 +416,7 @@ pub fn parse_body(body: &[u8]) -> Option<(AgentState, Option<BlockedKind>)> {
 
     let state = AgentState::from_word(state_bytes);
     let kind = if state == AgentState::Blocked {
-        kind_val.and_then(BlockedKind::from_word)
+        kind_val.map(BlockedKind::from_word)
     } else {
         None
     };
@@ -488,6 +510,16 @@ mod tests {
             (
                 b"\x1b]7501;state=blocked:kind=custom-unlisted\x07".as_slice(),
                 AgentState::Blocked,
+                Some(BlockedKind::Other),
+            ),
+            (
+                b"\x1b]7501;state=blocked:kind=elicitation\x07".as_slice(),
+                AgentState::Blocked,
+                Some(BlockedKind::Other),
+            ),
+            (
+                b"\x1b]7501;state=blocked\x07".as_slice(),
+                AgentState::Blocked,
                 None,
             ),
             (
@@ -530,7 +562,15 @@ mod tests {
         parser.process_at(b"\x1b]7501;state=idle\x07", t0);
 
         let long_word = format!("\x1b]7501;state={}\x07", "a".repeat(33));
-        let oversized_body = format!("\x1b]7501;state=working:pad={}\x07", "x".repeat(1024));
+        let prefix = b"state=working:pad=";
+        // 5 ("7501;") + 1018 = 1023 (>= VTE_TOTAL_LIMIT) -> discarded.
+        let oversized_body = format!(
+            "\x1b]7501;{}{}\x07",
+            std::str::from_utf8(prefix).unwrap(),
+            "x".repeat(MAX_BODY_BYTES + 1 - prefix.len())
+        );
+        // 16 `;`-separated vte params (`7501;` + 14 `;x` segments) -> discarded.
+        let too_many_params = format!("\x1b]7501;state=working:{}\x07", ";x".repeat(14));
         let invalid_cases: Vec<&[u8]> = vec![
             b"\x1b]7501;?\x07",
             b"\x1b]7501;\x07",
@@ -540,8 +580,10 @@ mod tests {
             b"\x1b]7501;state=idle!\x07",
             b"\x1b]7501;state=blocked:kind=BAD\x07",
             b"\x1b]7501;state=blocked:kind=\x07",
+            b"\x1b]7501;state=idle:kind=BAD\x07",
             long_word.as_bytes(),
             oversized_body.as_bytes(),
+            too_many_params.as_bytes(),
         ];
 
         for bad in invalid_cases {
@@ -550,16 +592,20 @@ mod tests {
             assert_eq!(parser.current().unwrap().state, AgentState::Idle);
         }
 
-        // Exact 1024-byte body is accepted.
-        let prefix = b"state=working:pad=";
-        let exact_1024 = format!(
+        // Exact MAX_BODY_BYTES (1017, total vte 1022 < 1023) and 15 vte params (13 `;` in body) are accepted.
+        let exact_max = format!(
             "\x1b]7501;{}{}\x07",
             std::str::from_utf8(prefix).unwrap(),
             "x".repeat(MAX_BODY_BYTES - prefix.len())
         );
-        let events = parser.process_with_events(exact_1024.as_bytes(), t0 + Duration::from_secs(2));
+        let events = parser.process_with_events(exact_max.as_bytes(), t0 + Duration::from_secs(2));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].state, AgentState::Working);
+
+        let max_params = format!("\x1b]7501;state=done:{}\x07", ";x".repeat(13));
+        let events = parser.process_with_events(max_params.as_bytes(), t0 + Duration::from_secs(3));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].state, AgentState::Done);
     }
 
     #[test]
