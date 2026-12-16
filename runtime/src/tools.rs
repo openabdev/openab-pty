@@ -2503,7 +2503,7 @@ mod tests {
 
     #[test]
     fn epoch_race_distinguishes_rotation_from_revoke_close_reason() {
-        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
         let s = session("epoch-race");
         let c = comp("mac-a");
         let key = (s.clone(), c.clone());
