@@ -409,6 +409,15 @@ DELETE /admin/sessions/{session}/tools-attach            Authorization: Bearer <
 
 - `secret` is returned **once**. The runtime keeps only `verifier`. Hand the secret
   to the Mac; do not store it anywhere the runtime can see.
+
+- **Epoch-race close reason on in-flight attach**: `serve_attached()` validates
+  the grant epoch under lock before installing the socket (fail-closed). If an
+  in-flight dial loses a race before install, the runtime closes with
+  `TOOLS_REVOKED` (`4010`) and distinguishes the close reason:
+  - Grant missing or expired: `"tools grant revoked by the admin plane"`
+  - Grant rotated (live grant exists with a newer epoch): `"tools grant rotated before attach (epoch mismatch)"`
+    When a dialer receives the rotation reason, it must obtain the new secret
+    out-of-band and must not redial with the same secret.
 - Minting again **rotates** the secret and resets the TTL. A Mac already attached
   stays attached; a Mac that redials must present the new secret. This is how a
   grant is renewed: mint before expiry, hand over the new secret.

@@ -868,6 +868,20 @@ impl ToolsHub {
     /// `(session, computer)` is evicted with `TAKEOVER`; different
     /// `computer_id`s on the same session do not evict each other. Runs until
     /// the socket closes.
+    fn attach_reject_reason(
+        grant: Option<&Grant>,
+        grant_epoch: u64,
+        now: Instant,
+    ) -> Option<&'static str> {
+        match grant {
+            Some(g) if g.expires_at > now && g.epoch == grant_epoch => None,
+            Some(g) if g.expires_at > now => {
+                Some("tools grant rotated before attach (epoch mismatch)")
+            }
+            _ => Some(close_reason(close_code::TOOLS_REVOKED)),
+        }
+    }
+
     pub async fn serve_attached(
         self: &Arc<Self>,
         session: SessionName,
@@ -893,31 +907,30 @@ impl ToolsHub {
             sys_info: Mutex::new(None),
         });
         let key = (session.clone(), computer.clone());
-        let (grant_valid, evicted) = {
+        let (reject_reason, evicted) = {
             let now = Instant::now();
             let grants = self.grants.lock();
-            let valid = grants
-                .get(&key)
-                .is_some_and(|g| g.expires_at > now && g.epoch == grant_epoch);
-            if !valid {
-                (false, None)
-            } else {
-                let evicted = self.attached.lock().insert(key.clone(), attached.clone());
-                (true, evicted)
+            match Self::attach_reject_reason(grants.get(&key), grant_epoch, now) {
+                None => {
+                    let evicted = self.attached.lock().insert(key.clone(), attached.clone());
+                    (None, evicted)
+                }
+                Some(reason) => (Some(reason), None),
             }
         };
-        if !grant_valid {
+        if let Some(reason) = reject_reason {
             tracing::info!(
                 %session,
                 %computer,
-                "tools attach lost race against grant revoke or expiry before install"
+                reason,
+                "tools attach lost race against grant revoke, expiry, or rotation before install"
             );
             let (mut sink, _) = socket.split();
             let _ = tokio::time::timeout(
                 Duration::from_secs(1),
                 sink.send(Message::Close(Some(CloseFrame {
                     code: close_code::TOOLS_REVOKED,
-                    reason: close_reason(close_code::TOOLS_REVOKED).into(),
+                    reason: reason.into(),
                 }))),
             )
             .await;
@@ -2485,6 +2498,42 @@ mod tests {
             start.elapsed() < Duration::from_millis(500),
             "call_with_timeout blocked past timeout on full queue: {:?}",
             start.elapsed()
+        );
+    }
+
+    #[test]
+    fn epoch_race_distinguishes_rotation_from_revoke_close_reason() {
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger);
+        let s = session("epoch-race");
+        let c = comp("mac-a");
+        let key = (s.clone(), c.clone());
+
+        let _ = hub.mint(&s, &c);
+        let epoch_v1 = hub.grants.lock().get(&key).unwrap().epoch;
+        assert_eq!(
+            ToolsHub::attach_reject_reason(hub.grants.lock().get(&key), epoch_v1, Instant::now()),
+            None
+        );
+
+        // Expired grant with matching epoch: dialer gets standard TOOLS_REVOKED close reason.
+        let expired_now = Instant::now() + Duration::from_secs(120);
+        assert_eq!(
+            ToolsHub::attach_reject_reason(hub.grants.lock().get(&key), epoch_v1, expired_now),
+            Some(close_reason(close_code::TOOLS_REVOKED))
+        );
+
+        // Rotation bumps epoch: stale v1 dialer gets rotation-specific close reason.
+        let _ = hub.mint(&s, &c);
+        assert_eq!(
+            ToolsHub::attach_reject_reason(hub.grants.lock().get(&key), epoch_v1, Instant::now()),
+            Some("tools grant rotated before attach (epoch mismatch)")
+        );
+
+        // Revoke removes grant: dialer gets standard TOOLS_REVOKED close reason.
+        assert!(hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
+        assert_eq!(
+            ToolsHub::attach_reject_reason(hub.grants.lock().get(&key), epoch_v1, Instant::now()),
+            Some(close_reason(close_code::TOOLS_REVOKED))
         );
     }
 }
