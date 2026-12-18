@@ -1664,14 +1664,24 @@ seed_dir = "{}"
     let mac = fake_mac(addr, "verifier-check", &secret, "ok")
         .await
         .expect("correct secret must attach");
-    let (status, list_attached_raw) =
-        http_request(addr, "GET", "/admin/sessions", Some(&admin_cred), None).await;
-    assert_eq!(status, 200);
-    let list_attached: Value = serde_json::from_str(&list_attached_raw).unwrap();
-    assert_eq!(
-        list_attached["tools"]["verifier-check"]["attached"],
-        json!(true)
-    );
+    // Axum resolves the WS 101 upgrade before the spawned `on_upgrade` task runs
+    // `ToolsHub::serve_attached` to register the slot as attached, so poll until
+    // the handler finishes installing it rather than assuming a single-shot read wins.
+    let attach_deadline = Instant::now() + IO_TIMEOUT;
+    let list_attached_raw = loop {
+        let (status, body) =
+            http_request(addr, "GET", "/admin/sessions", Some(&admin_cred), None).await;
+        assert_eq!(status, 200);
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        if parsed["tools"]["verifier-check"]["attached"] == json!(true) {
+            break body;
+        }
+        assert!(
+            Instant::now() < attach_deadline,
+            "verifier-check did not report attached=true within {IO_TIMEOUT:?}: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     assert!(!list_attached_raw.contains(&secret));
     assert!(!list_attached_raw.contains(&verifier));
     assert!(!list_attached_raw.contains(&expected_hex));
