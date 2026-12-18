@@ -438,6 +438,127 @@ impl Default for CapabilityProxy {
     }
 }
 
+/// Escape sequence that enables DECSET 2004 (bracketed paste mode).
+pub const BRACKETED_PASTE_ENABLE: &[u8] = b"\x1b[?2004h";
+
+/// Tracks whether the child currently has DECSET 2004 (bracketed paste mode)
+/// enabled, streaming across arbitrary PTY output chunk boundaries.
+///
+/// Unlike [`CapabilityProxy`]'s kitty keyboard model, this tracks the *child's*
+/// requested mode rather than a particular client's emulator state, so it is
+/// never reset on attach or gap. On attach/reattach, the session emits
+/// [`BRACKETED_PASTE_ENABLE`] whenever this tracker reports enabled, ensuring
+/// clients that start fresh (`scrollback_replay = false`, `tail=`, or after
+/// ring-buffer wrap) still wrap pastes in `\x1b[200~` … `\x1b[201~`.
+#[derive(Debug, Default)]
+pub struct BracketedPasteTracker {
+    enabled: bool,
+    state: BpState,
+    param: u32,
+    saw_2004: bool,
+    param_count: u8,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum BpState {
+    #[default]
+    Ground,
+    /// Saw `ESC` (0x1b).
+    Esc,
+    /// Saw `ESC [` (`CSI`).
+    CsiEntry,
+    /// Inside `CSI ?` parameter bytes (digits, `;`, `:`).
+    CsiDecParam,
+}
+
+impl BracketedPasteTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Observe live PTY output bytes. Handles sequences split across chunks.
+    pub fn process(&mut self, chunk: &[u8]) {
+        if self.state == BpState::Ground && !chunk.contains(&ESC) {
+            return;
+        }
+        for &b in chunk {
+            match self.state {
+                BpState::Ground => {
+                    if b == ESC {
+                        self.state = BpState::Esc;
+                    }
+                }
+                BpState::Esc => match b {
+                    b'[' => self.state = BpState::CsiEntry,
+                    // RIS resets terminal modes, including DECSET 2004.
+                    b'c' => {
+                        self.enabled = false;
+                        self.state = BpState::Ground;
+                    }
+                    ESC => {}
+                    _ => self.state = BpState::Ground,
+                },
+                BpState::CsiEntry => match b {
+                    b'?' => {
+                        self.reset_csi();
+                        self.state = BpState::CsiDecParam;
+                    }
+                    ESC => self.state = BpState::Esc,
+                    _ => self.state = BpState::Ground,
+                },
+                BpState::CsiDecParam => match b {
+                    b'0'..=b'9' => {
+                        self.param = self
+                            .param
+                            .saturating_mul(10)
+                            .saturating_add(u32::from(b - b'0'));
+                    }
+                    b';' | b':' => {
+                        if self.param_count < 24 && self.param == 2004 {
+                            self.saw_2004 = true;
+                        }
+                        self.param_count = self.param_count.saturating_add(1);
+                        self.param = 0;
+                    }
+                    0x40..=0x7e => {
+                        if self.param_count < 24 && self.param == 2004 {
+                            self.saw_2004 = true;
+                        }
+                        let total = self.param_count.saturating_add(1);
+                        if total <= 24 && self.saw_2004 {
+                            match b {
+                                b'h' => self.enabled = true,
+                                b'l' => self.enabled = false,
+                                _ => {}
+                            }
+                        }
+                        self.reset_csi();
+                        self.state = BpState::Ground;
+                    }
+                    ESC => {
+                        self.reset_csi();
+                        self.state = BpState::Esc;
+                    }
+                    _ => {
+                        self.reset_csi();
+                        self.state = BpState::Ground;
+                    }
+                },
+            }
+        }
+    }
+
+    fn reset_csi(&mut self) {
+        self.param = 0;
+        self.saw_2004 = false;
+        self.param_count = 0;
+    }
+}
+
 fn answer(consume: usize, response: Vec<u8>) -> Match {
     Match { consume, response }
 }
@@ -707,5 +828,84 @@ mod tests {
         let (out, resp) = run(b"\x1b[?62;22");
         assert_eq!(out, b"\x1b[?62;22");
         assert!(resp.is_empty());
+    }
+
+    #[test]
+    fn bracketed_paste_tracker_handles_enable_disable_and_variants() {
+        let mut t = BracketedPasteTracker::new();
+        assert!(!t.enabled());
+
+        t.process(b"plain output\r\n");
+        assert!(!t.enabled());
+
+        t.process(b"\x1b[?2004h");
+        assert!(t.enabled());
+
+        t.process(b"\x1b[?2004l");
+        assert!(!t.enabled());
+
+        // Zero-padded and combined DECSET/DECRST parameter lists.
+        t.process(b"\x1b[?02004h");
+        assert!(t.enabled());
+        t.process(b"\x1b[?1;2004;1049l");
+        assert!(!t.enabled());
+        t.process(b"\x1b[?1049;2004h");
+        assert!(t.enabled());
+
+        // RIS resets DECSET 2004.
+        t.process(b"\x1bc");
+        assert!(!t.enabled());
+    }
+
+    #[test]
+    fn bracketed_paste_tracker_handles_chunk_splits() {
+        let mut t = BracketedPasteTracker::new();
+        for b in b"prefix\x1b[?2004h" {
+            t.process(std::slice::from_ref(b));
+        }
+        assert!(t.enabled());
+
+        // Split RIS across chunks.
+        t.process(b"\x1b");
+        assert!(t.enabled());
+        t.process(b"c");
+        assert!(!t.enabled());
+
+        // Split disable sequence across chunks.
+        t.process(b"\x1b[?2004h");
+        assert!(t.enabled());
+        t.process(b"\x1b[?20");
+        assert!(t.enabled());
+        t.process(b"04l");
+        assert!(!t.enabled());
+    }
+
+    #[test]
+    fn bracketed_paste_tracker_ignores_invalid_and_non_decset() {
+        let mut t = BracketedPasteTracker::new();
+        // Non-private CSI, DECRQM query, wrong final byte, overflowing param.
+        t.process(b"\x1b[2004h");
+        t.process(b"\x1b[?2004$p");
+        t.process(b"\x1b[?2004m");
+        t.process(b"\x1b[?9999999999999999h");
+        assert!(!t.enabled());
+
+        // More than 24 parameter groups must be ignored (matches SwiftTerm).
+        let mut too_many = b"\x1b[?2004".to_vec();
+        for _ in 0..24 {
+            too_many.extend_from_slice(b";1");
+        }
+        too_many.push(b'h');
+        t.process(&too_many);
+        assert!(!t.enabled());
+
+        // Exactly 24 parameter groups is accepted.
+        let mut exact_24 = b"\x1b[?2004".to_vec();
+        for _ in 0..23 {
+            exact_24.extend_from_slice(b";1");
+        }
+        exact_24.push(b'h');
+        t.process(&exact_24);
+        assert!(t.enabled());
     }
 }
