@@ -35,7 +35,7 @@
 //! the lock stays authoritative, the atomics are its I/O-side mirror.
 
 use crate::audit::{AuditEvent, AuditKind, AuditLogger, TerminationClass};
-use crate::capproxy::CapabilityProxy;
+use crate::capproxy::{BracketedPasteTracker, CapabilityProxy, BRACKETED_PASTE_ENABLE};
 use crate::close_code;
 use crate::config::{PtyConfig, DEFAULT_HUMAN_PRESENCE_WINDOW_SECS};
 use crate::floor::{DraftTracker, FloorSessionView};
@@ -671,6 +671,10 @@ struct SessionIo {
     alive: AtomicBool,
     /// Streaming OSC 7501 parser fed once per live output chunk (leaf lock).
     osc7501: Mutex<Osc7501Parser>,
+    /// Tracks whether the child currently has DECSET 2004 enabled (leaf lock).
+    /// Locked inside `buffer` on both `on_output` and `attach` so replay/live
+    /// handoff never reorders `[?2004h` against a subsequent `[?2004l`.
+    bracketed_paste: Mutex<BracketedPasteTracker>,
     /// Timestamp of the last non-filtered keystroke chunk from an attach client (leaf lock).
     last_human_input: Mutex<Option<std::time::Instant>>,
 }
@@ -1531,6 +1535,7 @@ impl SessionManager {
             buffer: Mutex::new(RingBuffer::with_scrollback_kib(self.config.scrollback_kib)),
             alive: AtomicBool::new(true),
             osc7501: Mutex::new(Osc7501Parser::new()),
+            bracketed_paste: Mutex::new(BracketedPasteTracker::new()),
             last_human_input: Mutex::new(None),
         });
         let (input_tx, input_rx) = tokio::sync::mpsc::channel::<InputChunk>(INPUT_QUEUE_CHUNKS);
@@ -1757,6 +1762,7 @@ impl SessionManager {
             // lock. Capturing the end offset here is what makes the
             // replay-to-live handoff atomic: live bytes written after this point
             // go to the new subscriber, not into the replay slice.
+            let new_outbound = Outbound::new(conn, session.backlog_bounds);
             let buffer = session.io.buffer.lock();
             stream_offset = buffer.total_written();
             let base_replay = match since {
@@ -1773,13 +1779,37 @@ impl SessionManager {
                 Some(tail_bytes) => base_replay.map(|r| r.cap_tail(tail_bytes)),
                 None => base_replay,
             };
-            drop(buffer);
+            let emit_bracketed_paste = session.io.bracketed_paste.lock().enabled();
+            // Seed the fresh outbound before publishing it to `subscriber` (and
+            // while holding `buffer`) so AttachNotice, Gap, replay, and any
+            // re-emitted DECSET 2004 strictly precede live output from
+            // `on_output`.
+            new_outbound.push_control(ControlEvent::AttachNotice {
+                ephemeral_workspace: true,
+                teardown_best_effort: session.tier_best_effort,
+                externalise_with: "git push (lifecycle hooks are backup, not primary)",
+            });
+            if let Some(ref replay) = replay {
+                match replay {
+                    Replay::Contiguous { bytes, .. } => new_outbound.push_bytes(bytes),
+                    Replay::Gap {
+                        bytes_dropped,
+                        bytes,
+                        ..
+                    } => {
+                        new_outbound.push_control(ControlEvent::Gap {
+                            bytes_dropped: *bytes_dropped,
+                        });
+                        new_outbound.push_bytes(bytes);
+                    }
+                }
+            }
+            if emit_bracketed_paste {
+                new_outbound.push_bytes(BRACKETED_PASTE_ENABLE);
+            }
 
-            evicted = session
-                .io
-                .subscriber
-                .lock()
-                .replace(Outbound::new(conn, session.backlog_bounds));
+            evicted = session.io.subscriber.lock().replace(new_outbound);
+            drop(buffer);
         }
 
         // I/O only after the locks are gone, fenced by `conn`.
@@ -1802,11 +1832,6 @@ impl SessionManager {
             .io
             .subscriber_for(conn)
             .ok_or_else(|| Error::Other("attach lost the CAS immediately".into()))?;
-        outbound.push_control(ControlEvent::AttachNotice {
-            ephemeral_workspace: true,
-            teardown_best_effort: session.tier_best_effort,
-            externalise_with: "git push (lifecycle hooks are backup, not primary)",
-        });
         // Bring the kitty mirror in line with the emulator this client is about
         // to have: one that starts fresh (no cursor: a new view) or resets on
         // the gap frame (contract §4.1), and is then fed exactly `replay`. A
@@ -1822,19 +1847,6 @@ impl SessionManager {
                     None => &[],
                 };
                 proxy.lock().resync(fed);
-            }
-        }
-        if let Some(replay) = replay {
-            match replay {
-                Replay::Contiguous { bytes, .. } => outbound.push_bytes(&bytes),
-                Replay::Gap {
-                    bytes_dropped,
-                    bytes,
-                    ..
-                } => {
-                    outbound.push_control(ControlEvent::Gap { bytes_dropped });
-                    outbound.push_bytes(&bytes);
-                }
             }
         }
         // Attach-time initial size is part of resize propagation, not an extra.
@@ -2231,7 +2243,11 @@ impl SessionManager {
         session.io.osc7501.lock().process(&forwarded);
         // Buffer lock only. The state lock is never on the output path, so a
         // busy session cannot slow an attach, a renew, or a teardown.
-        session.io.buffer.lock().write(&forwarded);
+        {
+            let mut buffer = session.io.buffer.lock();
+            session.io.bracketed_paste.lock().process(&forwarded);
+            buffer.write(&forwarded);
+        }
         session.io.touch(self.epoch);
         let subscriber = session.io.subscriber.lock().clone();
         if let Some(outbound) = subscriber {
@@ -3312,6 +3328,183 @@ mod tests {
         spawner.emit(b"\x1b[<u");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(kitty_answer(&spawner).await, b"\x1b[?5u");
+    }
+
+    fn drain_outbound_bytes(outbound: &Outbound) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(item) = outbound.try_next() {
+            if let OutboundItem::Bytes(bytes) = item {
+                out.extend_from_slice(&bytes);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn attach_reemits_decset_2004_when_scrollback_replay_disabled() {
+        let spawner = FakeSpawner::new();
+        let manager = manager_with(
+            spawner.clone(),
+            "scrollback_replay = false",
+            SessionPolicy::default(),
+        );
+        let created = manager
+            .create(name("bp-norep"), WindowSize::default())
+            .unwrap();
+
+        // Child enables DECSET 2004 while detached.
+        spawner.emit(b"\x1b[?2004hready\r\n");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (attached, _) = manager
+            .attach_with_replay(
+                &name("bp-norep"),
+                created.generation,
+                WindowSize::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            drain_outbound_bytes(&attached.outbound),
+            b"\x1b[?2004h",
+            "fresh attach with scrollback_replay=false must re-emit DECSET 2004"
+        );
+
+        // Child disables DECSET 2004; reattach must not emit it.
+        spawner.emit(b"\x1b[?2004l");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (reattached, _) = manager
+            .attach_with_replay(
+                &name("bp-norep"),
+                created.generation,
+                WindowSize::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            drain_outbound_bytes(&reattached.outbound).is_empty(),
+            "reattach after DECRST 2004 must not emit DECSET 2004"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_reemits_decset_2004_after_ring_buffer_wrap_and_tail() {
+        let spawner = FakeSpawner::new();
+        let manager = manager_with(
+            spawner.clone(),
+            "scrollback_replay = true\nscrollback_kib = 1024",
+            SessionPolicy::default(),
+        );
+        let created = manager
+            .create(name("bp-wrap"), WindowSize::default())
+            .unwrap();
+
+        // Enable DECSET 2004, then emit > 1 MiB so the ring buffer evicts it.
+        spawner.emit(b"\x1b[?2004h");
+        let chunk = vec![b'X'; 64 * 1024];
+        for _ in 0..20 {
+            spawner.emit(&chunk);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Full replay: DECSET 2004 was evicted from the ring, so it must be re-emitted.
+        let (full, _) = manager
+            .attach_with_replay(
+                &name("bp-wrap"),
+                created.generation,
+                WindowSize::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        let full_bytes = drain_outbound_bytes(&full.outbound);
+        assert!(
+            full_bytes.ends_with(b"\x1b[?2004h"),
+            "attach after ring buffer wrap must re-emit DECSET 2004"
+        );
+
+        // Tail-capped replay: DECSET 2004 must still be re-emitted.
+        let (tailed, _) = manager
+            .attach_with_replay_tail(
+                &name("bp-wrap"),
+                created.generation,
+                WindowSize::default(),
+                None,
+                None,
+                Some(128),
+            )
+            .unwrap();
+        let tailed_bytes = drain_outbound_bytes(&tailed.outbound);
+        assert!(
+            tailed_bytes.ends_with(b"\x1b[?2004h"),
+            "tail-capped attach must re-emit DECSET 2004"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_does_not_emit_decset_2004_for_plain_shell() {
+        let spawner = FakeSpawner::new();
+        let manager = manager_with(
+            spawner.clone(),
+            "scrollback_replay = false",
+            SessionPolicy::default(),
+        );
+        let created = manager
+            .create(name("bp-plain"), WindowSize::default())
+            .unwrap();
+
+        spawner.emit(b"$ echo hi\r\nhi\r\n$ ");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (attached, _) = manager
+            .attach_with_replay(
+                &name("bp-plain"),
+                created.generation,
+                WindowSize::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            drain_outbound_bytes(&attached.outbound).is_empty(),
+            "plain shell without DECSET 2004 must not emit \x1b[?2004h"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_reemits_decset_2004_split_across_chunks() {
+        let spawner = FakeSpawner::new();
+        let manager = manager_with(
+            spawner.clone(),
+            "scrollback_replay = false",
+            SessionPolicy::default(),
+        );
+        let created = manager
+            .create(name("bp-split"), WindowSize::default())
+            .unwrap();
+
+        spawner.emit(b"\x1b[?20");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        spawner.emit(b"04h");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (attached, _) = manager
+            .attach_with_replay(
+                &name("bp-split"),
+                created.generation,
+                WindowSize::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            drain_outbound_bytes(&attached.outbound),
+            b"\x1b[?2004h",
+            "DECSET 2004 split across chunks must still be tracked and re-emitted"
+        );
     }
 
     #[tokio::test]
