@@ -362,7 +362,9 @@ jobs:
   # tested.
   merge:
     needs: build
-    if: github.event_name != 'pull_request'
+    # Use explicit !cancelled() + needs.build.result so the implicit success()
+    # wrapper does not skip merge when the transitive ci-retry job is skipped.
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
