@@ -2357,7 +2357,10 @@ mod tests {
         struct CaptureSink(Arc<Mutex<Vec<u8>>>);
 
         impl crate::audit::AuditSink for CaptureSink {
-            fn write(&self, event: &crate::audit::AuditEvent) -> Result<(), crate::audit::AuditError> {
+            fn write(
+                &self,
+                event: &crate::audit::AuditEvent,
+            ) -> Result<(), crate::audit::AuditError> {
                 use std::io::Write;
                 let mut guard = self.0.lock();
                 let _ = writeln!(guard, "{event:?}");
