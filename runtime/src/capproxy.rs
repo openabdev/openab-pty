@@ -708,4 +708,104 @@ mod tests {
         assert_eq!(out, b"\x1b[?62;22");
         assert!(resp.is_empty());
     }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn next_range(&mut self, n: usize) -> usize {
+            (self.next_u64() as usize) % n
+        }
+    }
+
+    fn process_in_chunks(input: &[u8], chunk_sizes: &[usize]) -> (Vec<u8>, Vec<u8>) {
+        let mut proxy = CapabilityProxy::new();
+        let mut out = Vec::with_capacity(input.len());
+        let mut resp = Vec::new();
+        let mut offset = 0usize;
+        let mut idx = 0usize;
+        while offset < input.len() {
+            let size = chunk_sizes[idx % chunk_sizes.len()].max(1);
+            let end = (offset + size).min(input.len());
+            let (chunk_out, chunk_resp) = proxy.process(&input[offset..end]);
+            out.extend_from_slice(&chunk_out);
+            resp.extend_from_slice(&chunk_resp);
+            offset = end;
+            idx += 1;
+        }
+        (out, resp)
+    }
+
+    #[test]
+    fn property_split_chunk_invariance_utf8_csi_and_decset_2004() {
+        const TOKENS: &[&[u8]] = &[
+            b"hello ",
+            "中文✓".as_bytes(),
+            "🚀".as_bytes(),
+            b"\r\n",
+            b"\x1b[32m",
+            b"\x1b[0m",
+            b"\x1b[1;34H",
+            b"\x1b[?2004h",
+            b"\x1b[?2004l",
+            b"\x1b[?02004h",
+            b"\x1b[?1;2004;25l",
+            b"\x1b[A",
+            b"\x1b[<0;1;1M",
+        ];
+
+        for seed in 1u64..=64 {
+            let mut rng = SplitMix64(seed);
+            let token_count = 8 + rng.next_range(32);
+            let mut stream = Vec::new();
+            let mut trace = Vec::with_capacity(token_count);
+            for _ in 0..token_count {
+                let tok_idx = rng.next_range(TOKENS.len());
+                trace.push(tok_idx);
+                stream.extend_from_slice(TOKENS[tok_idx]);
+            }
+
+            let (whole_out, whole_resp) = process_in_chunks(&stream, &[stream.len().max(1)]);
+            assert_eq!(
+                whole_out, stream,
+                "seed={seed} trace={trace:?}: whole-chunk output mismatch"
+            );
+            assert!(
+                whole_resp.is_empty(),
+                "seed={seed} trace={trace:?}: unexpected query response {whole_resp:?}"
+            );
+
+            // 1-byte-at-a-time split
+            let (byte_out, byte_resp) = process_in_chunks(&stream, &[1]);
+            assert_eq!(
+                (byte_out, byte_resp),
+                (whole_out.clone(), whole_resp.clone()),
+                "seed={seed} trace={trace:?}: 1-byte split diverged"
+            );
+
+            // Random multi-byte splits (including mid-UTF-8 and mid-CSI boundaries)
+            for trial in 0..8 {
+                let mut sizes = Vec::new();
+                let mut total = 0usize;
+                while total < stream.len() {
+                    let s = 1 + rng.next_range(9);
+                    sizes.push(s);
+                    total += s;
+                }
+                let (split_out, split_resp) = process_in_chunks(&stream, &sizes);
+                assert_eq!(
+                    (split_out, split_resp),
+                    (whole_out.clone(), whole_resp.clone()),
+                    "seed={seed} trial={trial} sizes={sizes:?} trace={trace:?}: random split diverged"
+                );
+            }
+        }
+    }
 }
