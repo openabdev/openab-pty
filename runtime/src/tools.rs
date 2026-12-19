@@ -2536,4 +2536,150 @@ mod tests {
             Some(close_reason(close_code::TOOLS_REVOKED))
         );
     }
+
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn next_range(&mut self, n: usize) -> usize {
+            (self.next_u64() as usize) % n
+        }
+    }
+
+    #[test]
+    fn property_toolshub_grant_lifecycle_state_machine() {
+        let sessions = [session("a"), session("b"), session("c")];
+        let computers = [comp("default"), comp("mac-2")];
+
+        for seed in 1u64..=32 {
+            let mut rng = SplitMix64(seed);
+            let hub = ToolsHub::new(Duration::from_secs(300), AuditLogger::default());
+            let mut live_sessions = [true, true, true];
+            let mut active: HashMap<(SessionName, ComputerId), (String, u64)> = HashMap::new();
+            let mut retired: Vec<(SessionName, ComputerId, String, u64)> = Vec::new();
+            let mut trace: Vec<String> = Vec::new();
+
+            for step in 0..80 {
+                let s_idx = rng.next_range(sessions.len());
+                let c_idx = rng.next_range(computers.len());
+                let s = sessions[s_idx].clone();
+                let c = computers[c_idx].clone();
+                let key = (s.clone(), c.clone());
+
+                match rng.next_range(5) {
+                    0 => {
+                        // mint (rotates any existing grant for (s, c))
+                        live_sessions[s_idx] = true;
+                        let minted = hub
+                            .mint_with_ttl(&s, &c, Duration::from_secs(120))
+                            .expect("mint within max_ttl");
+                        let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec())
+                            .expect("hex secret");
+                        let epoch = hub.grants.lock().get(&key).expect("grant stored").epoch;
+                        if let Some((old_secret, old_epoch)) =
+                            active.insert(key.clone(), (secret, epoch))
+                        {
+                            retired.push((s.clone(), c.clone(), old_secret, old_epoch));
+                        }
+                        trace.push(format!("step {step}: mint({s}, {c}) -> epoch={epoch}"));
+                    }
+                    1 => {
+                        // revoke single (session, computer)
+                        hub.revoke(&s, &c, close_code::TOOLS_REVOKED);
+                        if let Some((old_secret, old_epoch)) = active.remove(&key) {
+                            retired.push((s.clone(), c.clone(), old_secret, old_epoch));
+                        }
+                        trace.push(format!("step {step}: revoke({s}, {c})"));
+                    }
+                    2 => {
+                        // revoke entire session
+                        hub.revoke_session(&s, close_code::TOOLS_REVOKED);
+                        for comp_ref in &computers {
+                            let k = (s.clone(), comp_ref.clone());
+                            if let Some((old_secret, old_epoch)) = active.remove(&k) {
+                                retired.push((s.clone(), comp_ref.clone(), old_secret, old_epoch));
+                            }
+                        }
+                        trace.push(format!("step {step}: revoke_session({s})"));
+                    }
+                    3 => {
+                        // sweep a randomly dropped session
+                        live_sessions[s_idx] = false;
+                        hub.sweep(|name| {
+                            sessions
+                                .iter()
+                                .position(|cand| cand == name)
+                                .is_some_and(|i| live_sessions[i])
+                        });
+                        for comp_ref in &computers {
+                            let k = (s.clone(), comp_ref.clone());
+                            if let Some((old_secret, old_epoch)) = active.remove(&k) {
+                                retired.push((s.clone(), comp_ref.clone(), old_secret, old_epoch));
+                            }
+                        }
+                        trace.push(format!("step {step}: sweep(drop={s})"));
+                    }
+                    _ => {
+                        // verify active credential works & check attach_reject_reason == None
+                        if let Some((secret, epoch)) = active.get(&key) {
+                            let mut presented = SecretBytes::new(secret.as_bytes().to_vec());
+                            let got = hub.verify(&s, &c, &mut presented, "prop-test");
+                            assert_eq!(
+                                got.ok(),
+                                Some(*epoch),
+                                "seed={seed} step={step}: active credential rejected for ({s}, {c})\ntrace:\n{}",
+                                trace.join("\n")
+                            );
+                            let grants = hub.grants.lock();
+                            assert_eq!(
+                                ToolsHub::attach_reject_reason(
+                                    grants.get(&key),
+                                    *epoch,
+                                    Instant::now()
+                                ),
+                                None,
+                                "seed={seed} step={step}: active epoch rejected by attach_reject_reason for ({s}, {c})\ntrace:\n{}",
+                                trace.join("\n")
+                            );
+                        }
+                        trace.push(format!("step {step}: verify_active({s}, {c})"));
+                    }
+                }
+
+                // Invariant: every active grant for unrelated sessions remains intact.
+                for ((asess, acomp), (asecret, aepoch)) in &active {
+                    let mut presented = SecretBytes::new(asecret.as_bytes().to_vec());
+                    assert_eq!(
+                        hub.verify(asess, acomp, &mut presented, "prop-invariant").ok(),
+                        Some(*aepoch),
+                        "seed={seed} step={step}: unrelated active credential lost for ({asess}, {acomp})\ntrace:\n{}",
+                        trace.join("\n")
+                    );
+                }
+
+                // Invariant: no retired (revoked/swept/rotated) credential is ever accepted.
+                for (rs, rc, rsecret, repoch) in &retired {
+                    let mut presented = SecretBytes::new(rsecret.as_bytes().to_vec());
+                    assert!(
+                        hub.verify(rs, rc, &mut presented, "prop-retired").is_err(),
+                        "seed={seed} step={step}: retired credential ACCEPTED by verify for ({rs}, {rc})\ntrace:\n{}",
+                        trace.join("\n")
+                    );
+                    let grants = hub.grants.lock();
+                    assert!(
+                        ToolsHub::attach_reject_reason(grants.get(&(rs.clone(), rc.clone())), *repoch, Instant::now()).is_some(),
+                        "seed={seed} step={step}: retired epoch ACCEPTED by attach_reject_reason for ({rs}, {rc})\ntrace:\n{}",
+                        trace.join("\n")
+                    );
+                }
+            }
+        }
+    }
 }
