@@ -2353,30 +2353,24 @@ mod tests {
 
     #[test]
     fn tools_attach_logs_emit_fingerprint_only_never_plaintext_or_verifier_hex() {
-        #[derive(Clone)]
-        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        #[derive(Clone, Debug)]
+        struct CaptureSink(Arc<Mutex<Vec<u8>>>);
 
-        impl std::io::Write for BufWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
+        impl crate::audit::AuditSink for CaptureSink {
+            fn write(&self, event: &crate::audit::AuditEvent) -> Result<(), crate::audit::AuditError> {
+                use std::io::Write;
+                let mut guard = self.0.lock();
+                let _ = writeln!(guard, "{event:?}");
                 Ok(())
             }
         }
 
         let buf = Arc::new(Mutex::new(Vec::new()));
-        let sink = BufWriter(buf.clone());
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || sink.clone())
-            .finish();
-
-        let (secret, verifier_hex) = tracing::subscriber::with_default(subscriber, || {
-            let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
+        let hub = ToolsHub::new(
+            Duration::from_secs(60),
+            AuditLogger::with_sink(Arc::new(CaptureSink(buf.clone()))),
+        );
+        let (secret, verifier_hex) = {
             let s = session("log-check");
             let c = comp("default");
             let minted = hub.mint(&s, &c).unwrap();
@@ -2398,7 +2392,7 @@ mod tests {
             hub.verify(&s, &c, &mut presented_ok, "127.0.0.1").unwrap();
             assert!(hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
             (secret, verifier_hex)
-        });
+        };
 
         let logs = String::from_utf8(buf.lock().clone()).unwrap();
         assert!(
