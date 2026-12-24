@@ -2351,6 +2351,10 @@ mod tests {
         hub.verify(&s, &c, &mut valid, "test").unwrap();
     }
 
+    // Note: global `tracing` subscriber output capture is verified in the
+    // dedicated integration test `runtime/tests/tools_tracing_fingerprint.rs`
+    // using `set_global_default`, avoiding the parallel callsite-interest
+    // cache race under `cargo test --lib`.
     #[test]
     fn tools_attach_logs_emit_fingerprint_only_never_plaintext_or_verifier_hex() {
         #[derive(Clone, Debug)]
@@ -2368,86 +2372,57 @@ mod tests {
             }
         }
 
-        #[derive(Clone)]
-        struct TracingBufWriter(Arc<Mutex<Vec<u8>>>);
-
-        impl std::io::Write for TracingBufWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         let audit_buf = Arc::new(Mutex::new(Vec::new()));
-        let tracing_buf = Arc::new(Mutex::new(Vec::new()));
-        let tracing_writer = TracingBufWriter(tracing_buf.clone());
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(move || tracing_writer.clone())
-            .finish();
+        let hub = ToolsHub::new(
+            Duration::from_secs(60),
+            AuditLogger::with_sink(Arc::new(CaptureSink(audit_buf.clone()))),
+        );
+        let s = session("log-check");
+        let c = comp("default");
+        let minted = hub.mint(&s, &c).unwrap();
+        let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec()).unwrap();
+        let verifier_hex = minted
+            .verifier
+            .strip_prefix("sha256:")
+            .expect("sha256 prefix")
+            .to_owned();
 
-        let (secret, verifier_hex) = tracing::subscriber::with_default(subscriber, || {
-            tracing::callsite::rebuild_interest_cache();
-            let hub = ToolsHub::new(
-                Duration::from_secs(60),
-                AuditLogger::with_sink(Arc::new(CaptureSink(audit_buf.clone()))),
-            );
-            let s = session("log-check");
-            let c = comp("default");
-            let minted = hub.mint(&s, &c).unwrap();
-            let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec()).unwrap();
-            let verifier_hex = minted
-                .verifier
-                .strip_prefix("sha256:")
-                .expect("sha256 prefix")
-                .to_owned();
+        let mut wrong = secret.as_bytes().to_vec();
+        wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+        let mut presented_wrong = SecretBytes::new(wrong);
+        assert!(hub
+            .verify(&s, &c, &mut presented_wrong, "127.0.0.1")
+            .is_err());
 
-            let mut wrong = secret.as_bytes().to_vec();
-            wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
-            let mut presented_wrong = SecretBytes::new(wrong);
-            assert!(hub
-                .verify(&s, &c, &mut presented_wrong, "127.0.0.1")
-                .is_err());
-
-            let mut presented_ok = SecretBytes::new(secret.as_bytes().to_vec());
-            hub.verify(&s, &c, &mut presented_ok, "127.0.0.1").unwrap();
-            assert!(hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
-            (secret, verifier_hex)
-        });
+        let mut presented_ok = SecretBytes::new(secret.as_bytes().to_vec());
+        hub.verify(&s, &c, &mut presented_ok, "127.0.0.1").unwrap();
+        assert!(hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
 
         let audit_logs = String::from_utf8(audit_buf.lock().clone()).unwrap();
-        let tracing_logs = String::from_utf8(tracing_buf.lock().clone()).unwrap();
-        for (sink_name, logs) in [("audit", &audit_logs), ("tracing", &tracing_logs)] {
-            assert!(
-                logs.contains("ToolsGrantMinted"),
-                "missing mint event in {sink_name} logs: {logs}"
-            );
-            assert!(
-                logs.contains("ToolsAuthFailure"),
-                "missing auth failure event in {sink_name} logs: {logs}"
-            );
-            assert!(
-                logs.contains("ToolsGrantRevoked"),
-                "missing revoke event in {sink_name} logs: {logs}"
-            );
-            assert!(
-                logs.contains("credential_fingerprint"),
-                "missing fingerprint in {sink_name} logs: {logs}"
-            );
-            assert!(
-                !logs.contains(&secret),
-                "plaintext secret leaked into {sink_name} logs: {logs}"
-            );
-            assert!(
-                !logs.contains(&verifier_hex),
-                "raw verifier digest leaked into {sink_name} logs: {logs}"
-            );
-        }
+        assert!(
+            audit_logs.contains("ToolsGrantMinted"),
+            "missing mint event in audit logs: {audit_logs}"
+        );
+        assert!(
+            audit_logs.contains("ToolsAuthFailure"),
+            "missing auth failure event in audit logs: {audit_logs}"
+        );
+        assert!(
+            audit_logs.contains("ToolsGrantRevoked"),
+            "missing revoke event in audit logs: {audit_logs}"
+        );
+        assert!(
+            audit_logs.contains("credential_fingerprint"),
+            "missing fingerprint in audit logs: {audit_logs}"
+        );
+        assert!(
+            !audit_logs.contains(&secret),
+            "plaintext secret leaked into audit logs: {audit_logs}"
+        );
+        assert!(
+            !audit_logs.contains(&verifier_hex),
+            "raw verifier digest leaked into audit logs: {audit_logs}"
+        );
     }
 
     #[test]
