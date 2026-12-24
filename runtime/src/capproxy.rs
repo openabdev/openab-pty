@@ -943,9 +943,9 @@ mod tests {
         (out, resp)
     }
 
-    // Note (F4): `BracketedPasteTracker` lives in open PR #154 (`feat/144-bracketed-paste`)
-    // and is not present on this branch or `main` (`capproxy.rs:454` is inside `parse_params`).
-    // Any `CSI ? 2004 h/l` bytes below are therefore passive unrecognised-CSI pass-through only.
+    // Note (F4): `BracketedPasteTracker` (merged in PR #154, `capproxy.rs:454`) tracks
+    // DECSET/DECRST 2004 separately from `CapProxy`. Any `CSI ? 2004 h/l` bytes fed to
+    // `CapProxy` below are therefore passive unrecognised-CSI pass-through only.
 
     #[test]
     fn property_capproxy_passthrough_utf8_and_csi_chunk_invariance() {
@@ -1061,15 +1061,15 @@ mod tests {
                 OracleOp::KittyPush(raw) => {
                     out.extend_from_slice(token);
                     let screen = &mut self.kitty[usize::from(self.alt)];
-                    if screen.stack.len() >= KITTY_STACK_LIMIT {
+                    if screen.stack.len() >= 16 {
                         screen.stack.remove(0);
                     }
                     screen.stack.push(screen.flags);
-                    screen.flags = raw & KITTY_KNOWN_MASK;
+                    screen.flags = raw & 0x1f;
                 }
                 OracleOp::KittySet(raw, mode) => {
                     out.extend_from_slice(token);
-                    let new_flags = raw & KITTY_KNOWN_MASK;
+                    let new_flags = raw & 0x1f;
                     let screen = &mut self.kitty[usize::from(self.alt)];
                     match mode {
                         1 => screen.flags = new_flags,
