@@ -2368,12 +2368,35 @@ mod tests {
             }
         }
 
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let hub = ToolsHub::new(
-            Duration::from_secs(60),
-            AuditLogger::with_sink(Arc::new(CaptureSink(buf.clone()))),
-        );
-        let (secret, verifier_hex) = {
+        #[derive(Clone)]
+        struct TracingBufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for TracingBufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let audit_buf = Arc::new(Mutex::new(Vec::new()));
+        let tracing_buf = Arc::new(Mutex::new(Vec::new()));
+        let tracing_writer = TracingBufWriter(tracing_buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || tracing_writer.clone())
+            .finish();
+
+        let (secret, verifier_hex) = tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let hub = ToolsHub::new(
+                Duration::from_secs(60),
+                AuditLogger::with_sink(Arc::new(CaptureSink(audit_buf.clone()))),
+            );
             let s = session("log-check");
             let c = comp("default");
             let minted = hub.mint(&s, &c).unwrap();
@@ -2395,33 +2418,36 @@ mod tests {
             hub.verify(&s, &c, &mut presented_ok, "127.0.0.1").unwrap();
             assert!(hub.revoke(&s, &c, close_code::TOOLS_REVOKED));
             (secret, verifier_hex)
-        };
+        });
 
-        let logs = String::from_utf8(buf.lock().clone()).unwrap();
-        assert!(
-            logs.contains("ToolsGrantMinted"),
-            "missing mint audit: {logs}"
-        );
-        assert!(
-            logs.contains("ToolsAuthFailure"),
-            "missing auth failure audit: {logs}"
-        );
-        assert!(
-            logs.contains("ToolsGrantRevoked"),
-            "missing revoke audit: {logs}"
-        );
-        assert!(
-            logs.contains("credential_fingerprint"),
-            "missing fingerprint in audit logs: {logs}"
-        );
-        assert!(
-            !logs.contains(&secret),
-            "plaintext secret leaked into logs: {logs}"
-        );
-        assert!(
-            !logs.contains(&verifier_hex),
-            "raw verifier digest leaked into logs: {logs}"
-        );
+        let audit_logs = String::from_utf8(audit_buf.lock().clone()).unwrap();
+        let tracing_logs = String::from_utf8(tracing_buf.lock().clone()).unwrap();
+        for (sink_name, logs) in [("audit", &audit_logs), ("tracing", &tracing_logs)] {
+            assert!(
+                logs.contains("ToolsGrantMinted"),
+                "missing mint event in {sink_name} logs: {logs}"
+            );
+            assert!(
+                logs.contains("ToolsAuthFailure"),
+                "missing auth failure event in {sink_name} logs: {logs}"
+            );
+            assert!(
+                logs.contains("ToolsGrantRevoked"),
+                "missing revoke event in {sink_name} logs: {logs}"
+            );
+            assert!(
+                logs.contains("credential_fingerprint"),
+                "missing fingerprint in {sink_name} logs: {logs}"
+            );
+            assert!(
+                !logs.contains(&secret),
+                "plaintext secret leaked into {sink_name} logs: {logs}"
+            );
+            assert!(
+                !logs.contains(&verifier_hex),
+                "raw verifier digest leaked into {sink_name} logs: {logs}"
+            );
+        }
     }
 
     #[test]
@@ -2559,7 +2585,9 @@ mod tests {
             let mut rng = SplitMix64(seed);
             let hub = ToolsHub::new(Duration::from_secs(300), AuditLogger::default());
             let mut live_sessions = [true, true, true];
-            let mut active: HashMap<(SessionName, ComputerId), (String, u64)> = HashMap::new();
+            let mut active: HashMap<(SessionName, ComputerId), (String, u64, Instant)> =
+                HashMap::new();
+            let mut last_epoch: HashMap<(SessionName, ComputerId), u64> = HashMap::new();
             let mut retired: Vec<(SessionName, ComputerId, String, u64)> = Vec::new();
             let mut trace: Vec<String> = Vec::new();
 
@@ -2579,9 +2607,21 @@ mod tests {
                             .expect("mint within max_ttl");
                         let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec())
                             .expect("hex secret");
-                        let epoch = hub.grants.lock().get(&key).expect("grant stored").epoch;
-                        if let Some((old_secret, old_epoch)) =
-                            active.insert(key.clone(), (secret, epoch))
+                        let (epoch, expires_at) = {
+                            let grants = hub.grants.lock();
+                            let g = grants.get(&key).expect("grant stored");
+                            (g.epoch, g.expires_at)
+                        };
+                        if let Some(&prev_epoch) = last_epoch.get(&key) {
+                            assert!(
+                                epoch > prev_epoch,
+                                "seed={seed} step={step}: epoch did not advance for ({s}, {c}): prev={prev_epoch} new={epoch}\ntrace:\n{}",
+                                trace.join("\n")
+                            );
+                        }
+                        last_epoch.insert(key.clone(), epoch);
+                        if let Some((old_secret, old_epoch, _)) =
+                            active.insert(key.clone(), (secret, epoch, expires_at))
                         {
                             retired.push((s.clone(), c.clone(), old_secret, old_epoch));
                         }
@@ -2590,7 +2630,7 @@ mod tests {
                     1 => {
                         // revoke single (session, computer)
                         hub.revoke(&s, &c, close_code::TOOLS_REVOKED);
-                        if let Some((old_secret, old_epoch)) = active.remove(&key) {
+                        if let Some((old_secret, old_epoch, _)) = active.remove(&key) {
                             retired.push((s.clone(), c.clone(), old_secret, old_epoch));
                         }
                         trace.push(format!("step {step}: revoke({s}, {c})"));
@@ -2600,7 +2640,7 @@ mod tests {
                         hub.revoke_session(&s, close_code::TOOLS_REVOKED);
                         for comp_ref in &computers {
                             let k = (s.clone(), comp_ref.clone());
-                            if let Some((old_secret, old_epoch)) = active.remove(&k) {
+                            if let Some((old_secret, old_epoch, _)) = active.remove(&k) {
                                 retired.push((s.clone(), comp_ref.clone(), old_secret, old_epoch));
                             }
                         }
@@ -2617,15 +2657,15 @@ mod tests {
                         });
                         for comp_ref in &computers {
                             let k = (s.clone(), comp_ref.clone());
-                            if let Some((old_secret, old_epoch)) = active.remove(&k) {
+                            if let Some((old_secret, old_epoch, _)) = active.remove(&k) {
                                 retired.push((s.clone(), comp_ref.clone(), old_secret, old_epoch));
                             }
                         }
                         trace.push(format!("step {step}: sweep(drop={s})"));
                     }
                     _ => {
-                        // verify active credential works & check attach_reject_reason == None
-                        if let Some((secret, epoch)) = active.get(&key) {
+                        // verify active credential works & check virtual-clock expiry boundary
+                        if let Some((secret, epoch, expires_at)) = active.get(&key) {
                             let mut presented = SecretBytes::new(secret.as_bytes().to_vec());
                             let got = hub.verify(&s, &c, &mut presented, "prop-test");
                             assert_eq!(
@@ -2635,14 +2675,42 @@ mod tests {
                                 trace.join("\n")
                             );
                             let grants = hub.grants.lock();
+                            let g = grants.get(&key);
                             assert_eq!(
                                 ToolsHub::attach_reject_reason(
-                                    grants.get(&key),
+                                    g,
                                     *epoch,
-                                    Instant::now()
+                                    *expires_at - Duration::from_millis(1),
                                 ),
                                 None,
-                                "seed={seed} step={step}: active epoch rejected by attach_reject_reason for ({s}, {c})\ntrace:\n{}",
+                                "seed={seed} step={step}: active epoch rejected before expiry for ({s}, {c})\ntrace:\n{}",
+                                trace.join("\n")
+                            );
+                            assert!(
+                                ToolsHub::attach_reject_reason(g, *epoch, *expires_at).is_some(),
+                                "seed={seed} step={step}: expired epoch accepted at expires_at for ({s}, {c})\ntrace:\n{}",
+                                trace.join("\n")
+                            );
+                            assert!(
+                                ToolsHub::attach_reject_reason(
+                                    g,
+                                    *epoch,
+                                    *expires_at + Duration::from_secs(1),
+                                )
+                                .is_some(),
+                                "seed={seed} step={step}: expired epoch accepted past expires_at for ({s}, {c})\ntrace:\n{}",
+                                trace.join("\n")
+                            );
+                            drop(grants);
+
+                            // Wrong-secret presentation must always be rejected.
+                            let mut wrong = secret.as_bytes().to_vec();
+                            wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+                            let mut presented_wrong = SecretBytes::new(wrong);
+                            assert!(
+                                hub.verify(&s, &c, &mut presented_wrong, "prop-wrong-secret")
+                                    .is_err(),
+                                "seed={seed} step={step}: wrong secret ACCEPTED for ({s}, {c})\ntrace:\n{}",
                                 trace.join("\n")
                             );
                         }
@@ -2650,8 +2718,15 @@ mod tests {
                     }
                 }
 
-                // Invariant: every active grant for unrelated sessions remains intact.
-                for ((asess, acomp), (asecret, aepoch)) in &active {
+                // Invariant: every active grant for unrelated sessions remains intact,
+                // and cross-session / cross-computer presentation is rejected.
+                let active_snapshot: Vec<_> = active
+                    .iter()
+                    .map(|((asess, acomp), (asecret, aepoch, _))| {
+                        (asess.clone(), acomp.clone(), asecret.clone(), *aepoch)
+                    })
+                    .collect();
+                for (asess, acomp, asecret, aepoch) in &active_snapshot {
                     let mut presented = SecretBytes::new(asecret.as_bytes().to_vec());
                     assert_eq!(
                         hub.verify(asess, acomp, &mut presented, "prop-invariant").ok(),
@@ -2659,6 +2734,16 @@ mod tests {
                         "seed={seed} step={step}: unrelated active credential lost for ({asess}, {acomp})\ntrace:\n{}",
                         trace.join("\n")
                     );
+                    for (osess, ocomp, osecret, _) in &active_snapshot {
+                        if osess != asess || ocomp != acomp {
+                            let mut cross = SecretBytes::new(osecret.as_bytes().to_vec());
+                            assert!(
+                                hub.verify(asess, acomp, &mut cross, "prop-cross").is_err(),
+                                "seed={seed} step={step}: cross-key secret from ({osess}, {ocomp}) ACCEPTED for ({asess}, {acomp})\ntrace:\n{}",
+                                trace.join("\n")
+                            );
+                        }
+                    }
                 }
 
                 // Invariant: no retired (revoked/swept/rotated) credential is ever accepted.
@@ -2678,5 +2763,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn toolshub_verify_and_attach_reject_wall_clock_expiry() {
+        let hub = ToolsHub::new(Duration::from_secs(60), AuditLogger::default());
+        let s = session("expiry-check");
+        let c = comp("default");
+        let minted = hub
+            .mint_with_ttl(&s, &c, Duration::from_millis(20))
+            .expect("mint short ttl");
+        let secret = String::from_utf8(minted.plaintext.as_bytes().to_vec()).unwrap();
+        let epoch = hub
+            .grants
+            .lock()
+            .get(&(s.clone(), c.clone()))
+            .unwrap()
+            .epoch;
+
+        std::thread::sleep(Duration::from_millis(35));
+
+        let mut presented = SecretBytes::new(secret.into_bytes());
+        assert!(
+            hub.verify(&s, &c, &mut presented, "expiry-test").is_err(),
+            "verify must reject expired grant"
+        );
+        let grants = hub.grants.lock();
+        assert!(
+            ToolsHub::attach_reject_reason(grants.get(&(s, c)), epoch, Instant::now()).is_some(),
+            "attach_reject_reason must reject expired grant"
+        );
     }
 }

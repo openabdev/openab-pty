@@ -943,8 +943,12 @@ mod tests {
         (out, resp)
     }
 
+    // Note (F4): `BracketedPasteTracker` lives in open PR #154 (`feat/144-bracketed-paste`)
+    // and is not present on this branch or `main` (`capproxy.rs:454` is inside `parse_params`).
+    // Any `CSI ? 2004 h/l` bytes below are therefore passive unrecognised-CSI pass-through only.
+
     #[test]
-    fn property_split_chunk_invariance_utf8_csi_and_decset_2004() {
+    fn property_capproxy_passthrough_utf8_and_csi_chunk_invariance() {
         const TOKENS: &[&[u8]] = &[
             b"hello ",
             "中文✓".as_bytes(),
@@ -1007,5 +1011,261 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum OracleOp {
+        Pass,
+        Query(&'static [u8]),
+        KittyQuery,
+        KittyPush(u16),
+        KittySet(u16, u16),
+        KittyPop(u16),
+        AltScreen(bool),
+        Reset,
+    }
+
+    #[derive(Default)]
+    struct ShadowKitty {
+        flags: u16,
+        stack: Vec<u16>,
+    }
+
+    struct OracleModel {
+        kitty: [ShadowKitty; 2],
+        alt: bool,
+        answered: u64,
+    }
+
+    impl OracleModel {
+        fn new() -> Self {
+            Self {
+                kitty: [ShadowKitty::default(), ShadowKitty::default()],
+                alt: false,
+                answered: 0,
+            }
+        }
+
+        fn apply(&mut self, token: &[u8], op: OracleOp, out: &mut Vec<u8>, resp: &mut Vec<u8>) {
+            match op {
+                OracleOp::Pass => out.extend_from_slice(token),
+                OracleOp::Query(reply) => {
+                    resp.extend_from_slice(reply);
+                    self.answered += 1;
+                }
+                OracleOp::KittyQuery => {
+                    let flags = self.kitty[usize::from(self.alt)].flags;
+                    resp.extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
+                    self.answered += 1;
+                }
+                OracleOp::KittyPush(raw) => {
+                    out.extend_from_slice(token);
+                    let screen = &mut self.kitty[usize::from(self.alt)];
+                    if screen.stack.len() >= KITTY_STACK_LIMIT {
+                        screen.stack.remove(0);
+                    }
+                    screen.stack.push(screen.flags);
+                    screen.flags = raw & KITTY_KNOWN_MASK;
+                }
+                OracleOp::KittySet(raw, mode) => {
+                    out.extend_from_slice(token);
+                    let new_flags = raw & KITTY_KNOWN_MASK;
+                    let screen = &mut self.kitty[usize::from(self.alt)];
+                    match mode {
+                        1 => screen.flags = new_flags,
+                        2 => screen.flags |= new_flags,
+                        3 => screen.flags &= !new_flags,
+                        _ => {}
+                    }
+                }
+                OracleOp::KittyPop(raw_count) => {
+                    out.extend_from_slice(token);
+                    let count = usize::from(raw_count).max(1);
+                    let screen = &mut self.kitty[usize::from(self.alt)];
+                    if count > screen.stack.len() {
+                        screen.stack.clear();
+                        screen.flags = 0;
+                    } else {
+                        for _ in 0..count {
+                            if let Some(flags) = screen.stack.pop() {
+                                screen.flags = flags;
+                            }
+                        }
+                    }
+                }
+                OracleOp::AltScreen(set) => {
+                    out.extend_from_slice(token);
+                    self.alt = set;
+                }
+                OracleOp::Reset => {
+                    out.extend_from_slice(token);
+                    self.kitty = [ShadowKitty::default(), ShadowKitty::default()];
+                    self.alt = false;
+                }
+            }
+        }
+    }
+
+    fn run_tokens(tokens: &[&[u8]], group_sizes: &[usize]) -> (Vec<u8>, Vec<u8>, u64) {
+        let mut proxy = CapabilityProxy::new();
+        let mut out = Vec::new();
+        let mut resp = Vec::new();
+        let mut offset = 0usize;
+        let mut g_idx = 0usize;
+        while offset < tokens.len() {
+            let count = group_sizes[g_idx % group_sizes.len()].max(1);
+            let end = (offset + count).min(tokens.len());
+            let mut chunk = Vec::new();
+            for tok in &tokens[offset..end] {
+                chunk.extend_from_slice(tok);
+            }
+            let (c_out, c_resp) = proxy.process(&chunk);
+            out.extend_from_slice(&c_out);
+            resp.extend_from_slice(&c_resp);
+            offset = end;
+            g_idx += 1;
+        }
+        (out, resp, proxy.answered())
+    }
+
+    #[test]
+    fn property_capproxy_query_and_kitty_state_oracle() {
+        const OPS: &[(&[u8], OracleOp)] = &[
+            (b"abc", OracleOp::Pass),
+            ("✓".as_bytes(), OracleOp::Pass),
+            (b"\x1b[32m", OracleOp::Pass),
+            (b"\x1b[?2004h", OracleOp::Pass),
+            (b"\x1b[c", OracleOp::Query(b"\x1b[?65;4;1;2;6;21;22;17;28c")),
+            (
+                b"\x1b[00c",
+                OracleOp::Query(b"\x1b[?65;4;1;2;6;21;22;17;28c"),
+            ),
+            (b"\x1b[>c", OracleOp::Query(b"\x1b[>65;20;1c")),
+            (b"\x1b[5n", OracleOp::Query(b"\x1b[0n")),
+            (b"\x1b[05n", OracleOp::Query(b"\x1b[0n")),
+            (b"\x1b[?15n", OracleOp::Query(b"\x1b[?10n")),
+            (b"\x1b[?25n", OracleOp::Query(b"\x1b[?21n")),
+            (b"\x1b[?63;7n", OracleOp::Query(b"\x1bP7!~0000\x1b\\")),
+            (b"\x1b[?u", OracleOp::KittyQuery),
+            (
+                b"\x1b]10;?\x07",
+                OracleOp::Query(b"\x1b]10;rgb:c7c7/c7c7/c7c7\x07"),
+            ),
+            (
+                b"\x1b]11;?\x1b\\",
+                OracleOp::Query(b"\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\"),
+            ),
+            (
+                b"\x1b]10;?;?\x07",
+                OracleOp::Query(b"\x1b]10;rgb:c7c7/c7c7/c7c7\x07\x1b]11;rgb:1e1e/1e1e/1e1e\x07"),
+            ),
+            (b"\x1b[>1u", OracleOp::KittyPush(1)),
+            (b"\x1b[>3u", OracleOp::KittyPush(3)),
+            (b"\x1b[>31u", OracleOp::KittyPush(31)),
+            (b"\x1b[>63u", OracleOp::KittyPush(63)),
+            (b"\x1b[=5;1u", OracleOp::KittySet(5, 1)),
+            (b"\x1b[=2;2u", OracleOp::KittySet(2, 2)),
+            (b"\x1b[=1;3u", OracleOp::KittySet(1, 3)),
+            (b"\x1b[<u", OracleOp::KittyPop(0)),
+            (b"\x1b[<2u", OracleOp::KittyPop(2)),
+            (b"\x1b[?1049h", OracleOp::AltScreen(true)),
+            (b"\x1b[?1049l", OracleOp::AltScreen(false)),
+            (b"\x1b[?47h", OracleOp::AltScreen(true)),
+            (b"\x1b[?47l", OracleOp::AltScreen(false)),
+            (b"\x1bc", OracleOp::Reset),
+        ];
+
+        for seed in 1u64..=64 {
+            let mut rng = SplitMix64(seed ^ 0x5eed_cafe_1234_5678);
+            let count = 12 + rng.next_range(36);
+            let mut tokens = Vec::with_capacity(count);
+            let mut trace = Vec::with_capacity(count);
+            let mut model = OracleModel::new();
+            let mut expected_out = Vec::new();
+            let mut expected_resp = Vec::new();
+
+            for _ in 0..count {
+                let idx = rng.next_range(OPS.len());
+                let (tok, op) = OPS[idx];
+                tokens.push(tok);
+                trace.push(idx);
+                model.apply(tok, op, &mut expected_out, &mut expected_resp);
+            }
+
+            let whole = run_tokens(&tokens, &[tokens.len()]);
+            assert_eq!(
+                whole,
+                (expected_out.clone(), expected_resp.clone(), model.answered),
+                "seed={seed} trace={trace:?}: whole-stream oracle mismatch"
+            );
+
+            let single_tok = run_tokens(&tokens, &[1]);
+            assert_eq!(
+                single_tok, whole,
+                "seed={seed} trace={trace:?}: single-token chunking diverged from oracle"
+            );
+
+            for trial in 0..4 {
+                let mut sizes = Vec::new();
+                let mut total = 0usize;
+                while total < tokens.len() {
+                    let s = 1 + rng.next_range(5);
+                    sizes.push(s);
+                    total += s;
+                }
+                let grouped = run_tokens(&tokens, &sizes);
+                assert_eq!(
+                    grouped, whole,
+                    "seed={seed} trial={trial} sizes={sizes:?} trace={trace:?}: token-aligned chunking diverged"
+                );
+            }
+
+            // Arbitrary byte splits must never panic.
+            let mut flat = Vec::new();
+            for tok in &tokens {
+                flat.extend_from_slice(tok);
+            }
+            let _ = process_in_chunks(&flat, &[1]);
+            let _ = process_in_chunks(&flat, &[2, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn known_limitation_split_query_passes_through_unanswered() {
+        // Documents the deliberate chunk-scoped contract of `CapabilityProxy::process`:
+        // a query or kitty state update split across chunk boundaries is not buffered,
+        // so it passes through untouched with zero response and no state change.
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"\x1b[", b"c"),
+            (b"\x1b[5", b"n"),
+            (b"\x1b[?", b"u"),
+            (b"\x1b]10;", b"?\x07"),
+            (b"\x1b[>1", b"u"),
+        ];
+        for &(first, second) in cases {
+            let mut proxy = CapabilityProxy::new();
+            let (out1, resp1) = proxy.process(first);
+            let (out2, resp2) = proxy.process(second);
+            let mut combined = Vec::new();
+            combined.extend_from_slice(&out1);
+            combined.extend_from_slice(&out2);
+            let mut expected = Vec::new();
+            expected.extend_from_slice(first);
+            expected.extend_from_slice(second);
+            assert_eq!(combined, expected, "split sequence should pass through");
+            assert!(
+                resp1.is_empty() && resp2.is_empty(),
+                "split sequence should not be answered"
+            );
+            assert_eq!(proxy.answered(), 0);
+        }
+
+        // Confirm the split kitty push did not update state.
+        let mut proxy = CapabilityProxy::new();
+        let _ = proxy.process(b"\x1b[>3");
+        let _ = proxy.process(b"u");
+        let (out, resp) = proxy.process(b"\x1b[?u");
+        assert!(out.is_empty());
+        assert_eq!(resp, b"\x1b[?0u");
     }
 }
