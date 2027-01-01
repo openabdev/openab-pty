@@ -279,7 +279,10 @@ jobs:
 
           # 5. The channel's promise: the CLI is the latest, and it runs.
           case "${{ matrix.variant }}" in
-            antigravity) GOT="$(docker exec pty agy --version)" ;;
+            antigravity)
+              GOT="$(docker exec pty agy --version)"
+              docker exec pty agy acp --help >/dev/null
+              ;;
             claude)      GOT="$(docker exec pty claude --version)" ;;
             codex)       GOT="$(docker exec pty codex --version)" ;;
             copilot)     GOT="$(docker exec pty copilot --version)" ;;
